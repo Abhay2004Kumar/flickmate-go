@@ -1,0 +1,7 @@
+.env
+.env.*
+!.env.example
+.local/
+*.exe
+*.test
+coverage.out
