@@ -5,7 +5,6 @@ import (
 	"flickmate-go/internal/repository"
 	"flickmate-go/internal/services"
 	"go.mongodb.org/mongo-driver/v2/bson"
-	"math/rand/v2"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -48,26 +47,7 @@ func (a *API) createQuiz(r *http.Request, id ID) (any, error) {
 	} else {
 		items = items[:1]
 	}
-	questions := []question{}
-	for _, item := range items {
-		year, ok := item["year"].(int)
-		if !ok {
-			continue
-		}
-		label := "What year did " + item["title"].(string) + " premiere?"
-		options := []string{strconv.Itoa(year), strconv.Itoa(year - 2), strconv.Itoa(year - 5), strconv.Itoa(year - 1)}
-		for i := 1; i < len(options); i++ {
-			if year+i <= time.Now().Year() && rand.IntN(2) == 0 {
-				options[i] = strconv.Itoa(year + i)
-			}
-		}
-		correct := rand.IntN(4)
-		options[0], options[correct] = options[correct], options[0]
-		questions = append(questions, question{label, options, correct, "First released on " + item["releaseDate"].(string) + "."})
-		if len(questions) == 5 {
-			break
-		}
-	}
+	var questions []question
 	ai := false
 	var generated struct {
 		Questions []struct {
@@ -77,18 +57,18 @@ func (a *API) createQuiz(r *http.Request, id ID) (any, error) {
 			Explanation   string
 		}
 	}
-	if a.Catalog.AI.Generate(ctx, "Create five distinct factual, spoiler-free quiz questions about this verified movie or actor. Use the supplied details. Return questions as an array with question, options (4 distinct strings), correctAnswer (integer 0 to 3), explanation (one sentence).", services.QuizSchema, services.Object{"subject": name, "type": b.Type, "titles": items[:min(len(items), 6)]}, &generated) && len(generated.Questions) == 5 {
+	if a.Catalog.AI.Generate(ctx, "Create five distinct factual, spoiler-free quiz questions about this verified movie or actor. Use the supplied details. Return questions as an array with question, options (4 distinct strings), correctAnswer (integer 0 to 3), explanation (one sentence).", services.QuizSchema, services.Object{"subject": name, "type": b.Type, "titles": items[:min(len(items), 6)]}, &generated) && len(generated.Questions) == quizSize {
 		validated := []question{}
 		seen := map[string]bool{}
 		for _, q := range generated.Questions {
-			if !valid(q.Question, 300) || seen[q.Question] || len(q.Options) != 4 || q.CorrectAnswer == nil || *q.CorrectAnswer < 0 || *q.CorrectAnswer > 3 || !valid(q.Explanation, 500) {
+			if !valid(q.Question, 300) || seen[quizKey(q.Question)] || len(q.Options) != 4 || q.CorrectAnswer == nil || *q.CorrectAnswer < 0 || *q.CorrectAnswer > 3 || !valid(q.Explanation, 500) {
 				break
 			}
-			seen[q.Question] = true
+			seen[quizKey(q.Question)] = true
 			values := map[string]bool{}
 			for _, v := range q.Options {
 				if valid(v, 180) {
-					values[v] = true
+					values[quizKey(v)] = true
 				}
 			}
 			if len(values) != 4 {
@@ -96,18 +76,21 @@ func (a *API) createQuiz(r *http.Request, id ID) (any, error) {
 			}
 			validated = append(validated, question{q.Question, q.Options, *q.CorrectAnswer, q.Explanation})
 		}
-		if len(validated) == 5 {
+		if len(validated) == quizSize {
 			questions = validated
 			ai = true
 		}
 	}
-	if len(questions) == 0 {
-		return nil, missing
+	if !ai {
+		questions, e = a.catalogQuiz(ctx, items)
+		if e != nil {
+			return nil, e
+		}
 	}
-	title := name + " · Release dates"
-	if ai {
-		title = name + " · Trivia"
+	if len(questions) != quizSize {
+		return nil, problem{422, "There aren't enough facts for five questions. Try another movie or actor."}
 	}
+	title := name + " · Trivia"
 	res, e := a.DB.Collection("Quiz").InsertOne(ctx, M{"title": title, "userId": id, "questions": questions, "topic": b.Topic, "topicType": b.Type, "isAIGenerated": ai, "createdAt": time.Now(), "updatedAt": time.Now()})
 	if e != nil {
 		return nil, e

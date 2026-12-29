@@ -14,9 +14,14 @@ var textField = Object{"type": "string"}
 var intField = Object{"type": "integer"}
 var boolField = Object{"type": "boolean"}
 var InsightSchema = fields(Object{"text": textField}, "text")
-var QuizSchema = fields(Object{"questions": arrayOf(fields(Object{
-	"question": textField, "options": arrayOf(textField), "correctAnswer": intField, "explanation": textField,
-}, "question", "options", "correctAnswer", "explanation"))}, "questions")
+
+func fixedArray(item Object, size int) Object {
+	return Object{"type": "array", "items": item, "minItems": size, "maxItems": size}
+}
+
+var QuizSchema = fields(Object{"questions": fixedArray(fields(Object{
+	"question": textField, "options": fixedArray(textField, 4), "correctAnswer": Object{"type": "integer", "minimum": 0, "maximum": 3}, "explanation": textField,
+}, "question", "options", "correctAnswer", "explanation"), 5)}, "questions")
 var rankSchema = fields(Object{"picks": arrayOf(fields(Object{"index": intField, "reason": textField}, "index", "reason"))}, "picks")
 var searchSchema = fields(Object{
 	"type": textField, "language": textField, "country": textField, "genre": textField, "actor": textField,
