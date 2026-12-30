@@ -6,6 +6,8 @@ Standalone JSON backend for the FlickMate React Native app. The server uses [Gin
 
 Use Go 1.26.10 or newer and a MongoDB replica set. The Go command can download the module's toolchain when automatic toolchain selection is enabled.
 
+On Windows, run `./scripts/start-local.ps1` for the backend alone after the one-time replica setup below. It starts MongoDB if needed, uses the local flickmate_go database and binds the API to [127.0.0.1:3000](http://127.0.0.1:3000/health) alongside the Google callback. Ctrl+C stops the API and leaves MongoDB running. Live Stripe payments are disabled. Pass `-EnableDelivery` only when you want the configured email and push workers to process local jobs. The script leaves .env unchanged.
+
 1. On a fresh checkout, copy `.env.example` to `.env` and set TMDB_API_KEY. Keep this file private. Check DATABASE_URL before starting. On Windows, use `./scripts/start-android.ps1` to explicitly select the local replica, forward USB ports and enable push for device testing. Stop an existing API first.
 2. Supply a MongoDB replica set URI with a database name. For a new local instance, run the commands below. The initial setup needs mongod and mongosh. Transactions are used for account, library, review and poll changes.
 3. Run `go run ./cmd/api`. Visit [health](http://localhost:4100/health) and [readiness](http://localhost:4100/ready). Verify the upstream catalog with [the weekly shelf](http://localhost:4100/api/catalog?name=week).
@@ -30,11 +32,11 @@ mongosh --port 27018 --eval 'rs.initiate({_id:"flickmate",members:[{_id:0,host:"
 
 | Variable | Purpose |
 | --- | --- |
-| LISTEN_ADDR | Defaults to 127.0.0.1:4100. Use 0.0.0.0:4100 only for a trusted development LAN. |
+| LISTEN_ADDR | Explicit LISTEN_ADDR takes precedence. With only PORT set, the service listens on all IPv4 interfaces on that port. With neither set, it uses 127.0.0.1:4100. Use 0.0.0.0:4100 only for a trusted development LAN. |
 | DATABASE_URL | MongoDB database with replica set support. No production credentials are required for development. |
 | INIT_INDEXES | Set true only on a fresh local database. Leave off for an existing Prisma database. |
 | TMDB_API_KEY | Server-side TMDB API key or read token. |
-| ALLOWED_ORIGINS | Additional comma-separated browser origins. Local Expo preview uses port 8082. |
+| ALLOWED_ORIGINS | Exact comma-separated browser origins. Empty grants no cross-origin browser access. The local PowerShell launchers enable loopback previews on 8081 and 8082. For a direct local Go launch, set the preview origins explicitly. |
 
 See [provider setup](docs/migration.md#provider-setup) for Google, Stripe, SMTP, Gemini and push. Keep provider settings in the server environment.
 

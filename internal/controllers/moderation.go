@@ -27,7 +27,7 @@ func (a *API) Reports(r *http.Request, id ID) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	reports, e := repository.Find[M](ctx, a.DB, "ReviewReport", M{}, options.Find().SetSort(M{"createdAt": -1}).SetSkip(int64(pg-1)*20).SetLimit(20))
+	reports, e := repository.Find[M](ctx, a.DB, "ReviewReport", M{}, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}).SetSkip(int64(pg-1)*20).SetLimit(20))
 	if e != nil {
 		return nil, e
 	}

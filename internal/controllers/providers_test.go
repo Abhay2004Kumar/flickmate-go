@@ -111,6 +111,20 @@ func TestIntegrations(t *testing.T) {
 	if v, e := status(receipt); e != nil || v.(M)["status"] != "queued" {
 		t.Fatal("missing queued receipt", v, e)
 	}
+	jobs := db.Collection("DeliveryJob")
+	jobID := M{"_id": "contact:" + digest(receipt)}
+	if _, err := jobs.UpdateOne(ctx, jobID, M{"$set": M{"attempts": 1, "lease": bson.NewObjectID()}}); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := status(receipt); err != nil || v.(M)["status"] != "queued" {
+		t.Fatal("first send is still in flight", v, err)
+	}
+	if _, err := jobs.UpdateOne(ctx, jobID, M{"$unset": M{"lease": ""}}); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := status(receipt); err != nil || v.(M)["status"] != "retrying" {
+		t.Fatal("first retry", v, err)
+	}
 	for _, failed := range []bool{false, true} {
 		_, e = db.Collection("DeliveryJob").UpdateOne(ctx, M{"_id": "contact:" + digest(receipt)}, M{"$set": M{"failed": failed}})
 		if e != nil {
@@ -127,6 +141,9 @@ func TestIntegrations(t *testing.T) {
 	api.Stripe = Stripe{Secret: "sk_test_local", Signing: "whsec_local", Origin: "http://localhost:4100"}
 	const paid = `{"id":"cs_test_fixture","metadata":{"type":"donation","platform":"FlickMate"},"mode":"payment","currency":"inr","amount_total":5000,"customer_email":"donor@example.org","payment_status":"paid"}`
 	api.Stripe.Client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.Method == "GET" && r.URL.Path == "/v1/checkout/sessions/cs_test_fixture" {
+			return response(paid), nil
+		}
 		if r.FormValue("line_items[0][price_data][unit_amount]") != "5000" || r.Header.Get("Idempotency-Key") == "" {
 			t.Error("bad checkout form")
 		}
@@ -157,6 +174,12 @@ func TestIntegrations(t *testing.T) {
 			t.Fatal(coll, got, e)
 		}
 	}
+	if conf, err := api.PaymentConfig(nil, ID{}); err != nil || conf.(M)["enabled"] != true || conf.(M)["test"] != true {
+		t.Fatal("payment config", err)
+	}
+	if msg, err := api.PaymentReturn(httptest.NewRequest("GET", "/api/payments/return?session_id=cs_test_fixture", nil), ID{}); err != nil || !strings.Contains(string(msg.(BrowserText)), "Thank you") {
+		t.Fatal("confirmation failed", err)
+	}
 	count("Donation", 1)
 	count("DeliveryJob", 2)
 	req := httptest.NewRequest("POST", "/api/devices", strings.NewReader(`{"token":"ExpoPushToken[fixture_token]"}`))
@@ -174,13 +197,16 @@ func TestIntegrations(t *testing.T) {
 		}
 	}
 	count("DeliveryJob", 3)
+	workerCtx, stopWorker := context.WithCancel(ctx)
+	defer stopWorker()
 	api.Delivery.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
 		if strings.HasSuffix(r.URL.Path, "/send") {
+			stopWorker() // shutdown between the provider response and the lease write
 			return response(`{"data":{"status":"ok","id":"receipt"}}`), nil
 		}
 		return response(`{"data":{"receipt":{"status":"error","details":{"error":"DeviceNotRegistered"}}}}`), nil
 	})}
-	if !api.work(ctx, []string{"push"}) {
+	if !api.work(workerCtx, []string{"push"}) {
 		t.Fatal("push not claimed")
 	}
 	update, e := db.Collection("DeliveryJob").UpdateOne(ctx, M{"receipt": "receipt"}, M{"$set": M{"next": time.Now().Add(-time.Minute)}}, options.UpdateOne())
@@ -191,6 +217,15 @@ func TestIntegrations(t *testing.T) {
 		t.Fatal("receipt not checked")
 	}
 	count("PushDevice", 0)
+	done := make(chan struct{})
+	stopped, cancelWorker := context.WithCancel(ctx)
+	cancelWorker()
+	go func() { defer close(done); api.RunDelivery(stopped) }()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("delivery workers did not stop")
+	}
 	movieID, sid := bson.NewObjectID(), bson.NewObjectID()
 	_, e = db.Collection("Movie").InsertOne(ctx, M{"_id": movieID, "tmdbId": 101, "title": "Upcoming"})
 	if e != nil {
@@ -237,6 +272,31 @@ func TestGoogleRedirect(t *testing.T) {
 	for _, invalid := range []string{"http://localhost:3001/api/auth/callback/google", "http://example.org/api/auth/google/callback", "https://example.org/api/auth/callback/google"} {
 		if NewGoogle("a", "b", invalid) != nil {
 			t.Fatal("unexpected callback", invalid)
+		}
+	}
+}
+
+func TestGoogleExpoReturns(t *testing.T) {
+	local := NewGoogle("client", "secret", LocalGoogleCallback)
+	hosted := NewGoogle("client", "secret", "https://server.test/api/auth/google/callback")
+	for _, host := range []string{"localhost", "127.0.0.1"} {
+		for _, port := range []string{"8081", "8082"} {
+			origin := host + ":" + port
+			for _, target := range []string{"exp://" + origin + "/--/auth/google", "http://" + origin + "/"} {
+				if !local.validReturn(target) || hosted.validReturn(target) {
+					t.Errorf("wrong preview access for %s", target)
+				}
+			}
+		}
+	}
+	for _, g := range []*Google{local, hosted} {
+		if !g.validReturn("flickmate://auth/google") {
+			t.Error("native handoff rejected")
+		}
+		for _, target := range []string{"http://localhost:8081/other", "http://localhost:8081/?next=example", "exp://localhost:8083/--/auth/google", "http://localhost.example:8081/", "exp://127.0.0.1:8081/--/auth/google#preview"} {
+			if g.validReturn(target) {
+				t.Errorf("unexpected handoff %s", target)
+			}
 		}
 	}
 }

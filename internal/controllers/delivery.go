@@ -121,7 +121,7 @@ func (d Delivery) expo(ctx context.Context, token string, j job) (expoResult, er
 	}
 	client := d.HTTP
 	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
+		client = &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	}
 	res, e := client.Do(req)
 	if e != nil {
@@ -284,9 +284,14 @@ func (a *API) work(ctx context.Context, kinds []string) bool {
 			log.Printf("Delivery exhausted retries for %s", j.Kind)
 		}
 	}
-	_, err = coll.UpdateOne(ctx, M{"_id": j.ID, "lease": lease}, M{"$set": set, "$unset": unset})
+	// Finish the lease write even when shutdown cancels the worker after a send.
+	ack, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer stop()
+	result, err := coll.UpdateOne(ack, M{"_id": j.ID, "lease": lease}, M{"$set": set, "$unset": unset})
 	if err != nil {
 		log.Print("Delivery lease update failed")
+	} else if result.MatchedCount == 0 {
+		log.Print("Delivery lease changed before acknowledgement")
 	}
 	return true
 }

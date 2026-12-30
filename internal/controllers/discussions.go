@@ -48,10 +48,10 @@ func (a *API) Threads(r *http.Request, id ID) (any, error) {
 			filter["$or"] = bson.A{M{"title": contains}, M{"content": contains}}
 		}
 		limit := 10
-		ordering := bson.D{{Key: "isPinned", Value: -1}, {Key: "createdAt", Value: -1}}
+		ordering := bson.D{{Key: "isPinned", Value: -1}, {Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}
 		if replies {
 			limit = 200
-			ordering = bson.D{{Key: "createdAt", Value: 1}}
+			ordering = bson.D{{Key: "createdAt", Value: 1}, {Key: "_id", Value: 1}}
 		}
 		trending := path == "/api/social" && r.URL.Query().Get("mode") == "discussions"
 		offset := (pg - 1) * limit

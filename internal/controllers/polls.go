@@ -27,7 +27,7 @@ func (a *API) Polls(r *http.Request, id ID) (any, error) {
 		if e != nil {
 			return nil, e
 		}
-		rows, e := repository.Find[M](ctx, a.DB, "Poll", filter, options.Find().SetSort(M{"createdAt": -1}).SetSkip(int64(pg-1)*10).SetLimit(10))
+		rows, e := repository.Find[M](ctx, a.DB, "Poll", filter, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}).SetSkip(int64(pg-1)*10).SetLimit(10))
 		if e != nil {
 			return nil, e
 		}
@@ -160,17 +160,17 @@ func (a *API) Community(r *http.Request, id ID) (any, error) {
 	ctx := r.Context()
 	name := "Badge"
 	filter := M{}
-	opt := options.Find().SetSort(M{"name": 1}).SetLimit(20).SetSkip(int64(pg-1) * 20)
+	opt := options.Find().SetSort(bson.D{{Key: "name", Value: 1}, {Key: "_id", Value: 1}}).SetLimit(20).SetSkip(int64(pg-1) * 20)
 	switch r.URL.Path {
 	case "/api/leaderboard":
 		name = "User"
-		opt.SetProjection(M{"username": 1, "image": 1, "name": 1, "points": 1, "level": 1}).SetSort(M{"points": -1})
+		opt.SetProjection(M{"username": 1, "image": 1, "name": 1, "points": 1, "level": 1}).SetSort(bson.D{{Key: "points", Value: -1}, {Key: "_id", Value: -1}})
 		if days := map[string]int{"week": 7, "month": 30}[r.URL.Query().Get("timeframe")]; days > 0 {
 			filter["lastActive"] = M{"$gte": time.Now().AddDate(0, 0, -days)}
 		}
 	case "/api/quiz":
 		name = "Quiz"
-		opt.SetProjection(M{"title": 1, "topic": 1, "createdAt": 1}).SetSort(M{"createdAt": -1})
+		opt.SetProjection(M{"title": 1, "topic": 1, "createdAt": 1}).SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}})
 	}
 	total, e := a.DB.Collection(name).CountDocuments(ctx, filter)
 	if e != nil {

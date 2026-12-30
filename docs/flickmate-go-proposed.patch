@@ -1,0 +1,823 @@
+diff --git a/README.md b/README.md
+index 3068d44..1734356 100644
+--- a/README.md
++++ b/README.md
+@@ -32,11 +32,11 @@ mongosh --port 27018 --eval 'rs.initiate({_id:"flickmate",members:[{_id:0,host:"
+ 
+ | Variable | Purpose |
+ | --- | --- |
+-| LISTEN_ADDR | Defaults to 127.0.0.1:4100. Use 0.0.0.0:4100 only for a trusted development LAN. |
++| LISTEN_ADDR | Explicit LISTEN_ADDR takes precedence. With only PORT set, the service listens on all IPv4 interfaces on that port. With neither set, it uses 127.0.0.1:4100. Use 0.0.0.0:4100 only for a trusted development LAN. |
+ | DATABASE_URL | MongoDB database with replica set support. No production credentials are required for development. |
+ | INIT_INDEXES | Set true only on a fresh local database. Leave off for an existing Prisma database. |
+ | TMDB_API_KEY | Server-side TMDB API key or read token. |
+-| ALLOWED_ORIGINS | Additional comma-separated browser origins. Local Expo preview uses port 8082. |
++| ALLOWED_ORIGINS | Exact comma-separated browser origins. Empty grants no cross-origin browser access. The local PowerShell launchers enable loopback previews on 8081 and 8082. For a direct local Go launch, set the preview origins explicitly. |
+ 
+ See [provider setup](docs/migration.md#provider-setup) for Google, Stripe, SMTP, Gemini and push. Keep provider settings in the server environment.
+ 
+diff --git a/cmd/api/main.go b/cmd/api/main.go
+index 9060dd6..a242646 100644
+--- a/cmd/api/main.go
++++ b/cmd/api/main.go
+@@ -24,6 +24,20 @@ import (
+ 	"github.com/joho/godotenv"
+ )
+ 
++func listenAddress(addr, port string) (string, error) {
++	if addr != "" {
++		return addr, nil
++	}
++	if port == "" {
++		return "127.0.0.1:4100", nil
++	}
++	n, err := strconv.Atoi(port)
++	if err != nil || n < 1 || n > 65535 {
++		return "", errors.New("invalid PORT")
++	}
++	return net.JoinHostPort("0.0.0.0", strconv.Itoa(n)), nil
++}
++
+ func main() {
+ 	if err := godotenv.Load(); err != nil && !os.IsNotExist(err) {
+ 		log.Fatal("Cannot parse .env")
+@@ -31,9 +45,9 @@ func main() {
+ 	if os.Getenv("GIN_MODE") == "" {
+ 		gin.SetMode(gin.ReleaseMode)
+ 	}
+-	addr := os.Getenv("LISTEN_ADDR")
+-	if addr == "" {
+-		addr = "127.0.0.1:4100"
++	addr, err := listenAddress(os.Getenv("LISTEN_ADDR"), os.Getenv("PORT"))
++	if err != nil {
++		log.Fatal(err)
+ 	}
+ 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+ 	defer stop()
+@@ -42,7 +56,13 @@ func main() {
+ 		log.Fatal("Invalid MongoDB configuration. Include a database name in DATABASE_URL.")
+ 	}
+ 	if db != nil {
+-		defer db.Client().Disconnect(context.Background())
++		defer func() {
++			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++			defer cancel()
++			if err := db.Client().Disconnect(closeCtx); err != nil {
++				log.Print("MongoDB disconnect incomplete")
++			}
++		}()
+ 		if os.Getenv("INIT_INDEXES") == "true" {
+ 			initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+ 			err = repository.Indexes(initCtx, db)
+@@ -94,7 +114,12 @@ func main() {
+ 		<-ctx.Done()
+ 		drain, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+ 		defer cancel()
+-		_ = server.Shutdown(drain)
++		if err := server.Shutdown(drain); err != nil {
++			log.Print("HTTP drain incomplete, closing remaining connections")
++			if closeErr := server.Close(); closeErr != nil {
++				log.Print("HTTP close incomplete")
++			}
++		}
+ 		close(done)
+ 	}()
+ 	log.Printf("FlickMate Go API listening on %s", addr)
+diff --git a/cmd/api/main_test.go b/cmd/api/main_test.go
+new file mode 100644
+index 0000000..d379c3b
+--- /dev/null
++++ b/cmd/api/main_test.go
+@@ -0,0 +1,14 @@
++package main
++
++import "testing"
++
++func TestListenAddress(t *testing.T) {
++	for _, tc := range []struct{ addr, port, want string }{
++		{"", "", "127.0.0.1:4100"}, {"", "10000", "0.0.0.0:10000"}, {"127.0.0.1:3000", "10000", "127.0.0.1:3000"}, {"", "65536", ""}, {"", "0", ""}, {"", "api", ""},
++	} {
++		got, err := listenAddress(tc.addr, tc.port)
++		if got != tc.want || (err != nil) != (tc.want == "") {
++			t.Errorf("%+v got %q %v", tc, got, err)
++		}
++	}
++}
+diff --git a/internal/controllers/account.go b/internal/controllers/account.go
+index f515dd6..0328f62 100644
+--- a/internal/controllers/account.go
++++ b/internal/controllers/account.go
+@@ -8,9 +8,11 @@ import (
+ 	"go.mongodb.org/mongo-driver/v2/bson"
+ 	"go.mongodb.org/mongo-driver/v2/mongo"
+ 	"go.mongodb.org/mongo-driver/v2/mongo/options"
++	"golang.org/x/sync/errgroup"
+ 	"net/http"
+ 	"net/url"
+ 	"slices"
++	"sync"
+ 	"time"
+ )
+ 
+@@ -166,6 +168,32 @@ func (a *API) Account(r *http.Request, id ID) (any, error) {
+ 	if e := a.DB.Collection("User").FindOne(ctx, M{"_id": id}, options.FindOne().SetProjection(M{"email": 1, "name": 1, "username": 1, "image": 1, "bio": 1, "level": 1, "points": 1, "createdAt": 1})).Decode(&u); e != nil {
+ 		return nil, e
+ 	}
++	if r.URL.Path == "/api/user/progress" {
++		stats := M{}
++		var mu sync.Mutex
++		g, child := errgroup.WithContext(ctx)
++		g.SetLimit(3)
++		for key, coll := range map[string]string{"totalReviews": "Review", "totalVerdicts": "Verdict", "totalQuizzes": "QuizAttempt", "totalDiscussions": "Discussion"} {
++			g.Go(func() error {
++				n, e := a.DB.Collection(coll).CountDocuments(child, M{"userId": id})
++				if e != nil {
++					return e
++				}
++				mu.Lock()
++				stats[key] = n
++				mu.Unlock()
++				return nil
++			})
++		}
++		if err := g.Wait(); err != nil {
++			return nil, err
++		}
++		state, e := a.badges(ctx, id, false)
++		if e != nil {
++			return nil, e
++		}
++		return M{"data": M{"points": M{"level": u["level"], "totalPoints": u["points"], "statistics": stats}, "badges": state}}, nil
++	}
+ 	p, e := a.prefs(ctx, id)
+ 	if e != nil {
+ 		return nil, e
+@@ -192,20 +220,6 @@ func (a *API) Account(r *http.Request, id ID) (any, error) {
+ 		u["joinedAt"] = u["createdAt"]
+ 		u["stats"] = M{"moviesWatched": len(w.Movies), "showsWatched": len(w.TV), "watchlistCount": len(list.Movies) + len(list.TV)}
+ 		return M{"data": u}, nil
+-	case "/api/user/progress":
+-		stats := M{}
+-		for key, coll := range map[string]string{"totalReviews": "Review", "totalVerdicts": "Verdict", "totalQuizzes": "QuizAttempt", "totalDiscussions": "Discussion"} {
+-			n, e := a.DB.Collection(coll).CountDocuments(ctx, M{"userId": id})
+-			if e != nil {
+-				return nil, e
+-			}
+-			stats[key] = n
+-		}
+-		state, e := a.badges(ctx, id, false)
+-		if e != nil {
+-			return nil, e
+-		}
+-		return M{"data": M{"points": M{"level": u["level"], "totalPoints": u["points"], "statistics": stats}, "badges": state}}, nil
+ 	case "/api/personal":
+ 		if !p.Mood.Privacy.Allow {
+ 			return M{"picks": []M{}}, nil
+diff --git a/internal/controllers/auth.go b/internal/controllers/auth.go
+index 47110b4..1cd9e07 100644
+--- a/internal/controllers/auth.go
++++ b/internal/controllers/auth.go
+@@ -10,6 +10,7 @@ import (
+ 	"fmt"
+ 	"go.mongodb.org/mongo-driver/v2/bson"
+ 	"go.mongodb.org/mongo-driver/v2/mongo"
++	"go.mongodb.org/mongo-driver/v2/mongo/options"
+ 	"golang.org/x/crypto/bcrypt"
+ 	"net/http"
+ 	"net/mail"
+@@ -40,9 +41,9 @@ func (a *API) authenticate(r *http.Request) (ID, error) {
+ 	var s struct {
+ 		User ID `bson:"userId"`
+ 	}
+-	e := a.DB.Collection("Session").FindOne(r.Context(), M{"sessionToken": digest(header[7:]), "expires": M{"$gt": time.Now()}}).Decode(&s)
++	e := a.DB.Collection("Session").FindOne(r.Context(), M{"sessionToken": digest(header[7:]), "expires": M{"$gt": time.Now()}}, options.FindOne().SetProjection(M{"userId": 1, "_id": 0})).Decode(&s)
+ 	if e == nil {
+-		e = a.DB.Collection("User").FindOne(r.Context(), M{"_id": s.User}).Err()
++		e = a.DB.Collection("User").FindOne(r.Context(), M{"_id": s.User}, options.FindOne().SetProjection(M{"_id": 1})).Err()
+ 	}
+ 	if errors.Is(e, mongo.ErrNoDocuments) {
+ 		return ID{}, unauthorized
+@@ -64,7 +65,7 @@ func (a *API) Auth(r *http.Request, id ID) (any, error) {
+ 	action := strings.TrimPrefix(r.URL.Path, "/api/auth/")
+ 	switch action {
+ 	case "session":
+-		e := users.FindOne(ctx, M{"_id": id}).Decode(&user)
++		e := users.FindOne(ctx, M{"_id": id}, options.FindOne().SetProjection(M{"name": 1, "username": 1, "email": 1, "role": 1, "image": 1})).Decode(&user)
+ 		return M{"user": user}, e
+ 	case "logout":
+ 		session := digest(r.Header.Get("Authorization")[7:])
+diff --git a/internal/controllers/collections.go b/internal/controllers/collections.go
+index 114c4c3..709691e 100644
+--- a/internal/controllers/collections.go
++++ b/internal/controllers/collections.go
+@@ -136,7 +136,7 @@ func (a *API) Collections(r *http.Request, id ID) (any, error) {
+ 		}
+ 		filter = M{"_id": cid, "$or": bson.A{M{"isPublic": true}, M{"userId": id}}}
+ 	}
+-	rows, e := repository.Find[M](ctx, a.DB, "Collection", filter, options.Find().SetSort(M{"updatedAt": -1}).SetSkip(int64(pg-1)*24).SetLimit(24))
++	rows, e := repository.Find[M](ctx, a.DB, "Collection", filter, options.Find().SetSort(bson.D{{Key: "updatedAt", Value: -1}, {Key: "_id", Value: -1}}).SetSkip(int64(pg-1)*24).SetLimit(24))
+ 	if e != nil {
+ 		return nil, e
+ 	}
+diff --git a/internal/controllers/delivery.go b/internal/controllers/delivery.go
+index 4a24df5..e36eb0f 100644
+--- a/internal/controllers/delivery.go
++++ b/internal/controllers/delivery.go
+@@ -121,7 +121,7 @@ func (d Delivery) expo(ctx context.Context, token string, j job) (expoResult, er
+ 	}
+ 	client := d.HTTP
+ 	if client == nil {
+-		client = &http.Client{Timeout: 10 * time.Second}
++		client = &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+ 	}
+ 	res, e := client.Do(req)
+ 	if e != nil {
+@@ -284,9 +284,14 @@ func (a *API) work(ctx context.Context, kinds []string) bool {
+ 			log.Printf("Delivery exhausted retries for %s", j.Kind)
+ 		}
+ 	}
+-	_, err = coll.UpdateOne(ctx, M{"_id": j.ID, "lease": lease}, M{"$set": set, "$unset": unset})
++	// Finish the lease write even when shutdown cancels the worker after a send.
++	ack, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
++	defer stop()
++	result, err := coll.UpdateOne(ack, M{"_id": j.ID, "lease": lease}, M{"$set": set, "$unset": unset})
+ 	if err != nil {
+ 		log.Print("Delivery lease update failed")
++	} else if result.MatchedCount == 0 {
++		log.Print("Delivery lease changed before acknowledgement")
+ 	}
+ 	return true
+ }
+diff --git a/internal/controllers/discussions.go b/internal/controllers/discussions.go
+index c0c567e..29bac5e 100644
+--- a/internal/controllers/discussions.go
++++ b/internal/controllers/discussions.go
+@@ -48,10 +48,10 @@ func (a *API) Threads(r *http.Request, id ID) (any, error) {
+ 			filter["$or"] = bson.A{M{"title": contains}, M{"content": contains}}
+ 		}
+ 		limit := 10
+-		ordering := bson.D{{Key: "isPinned", Value: -1}, {Key: "createdAt", Value: -1}}
++		ordering := bson.D{{Key: "isPinned", Value: -1}, {Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}
+ 		if replies {
+ 			limit = 200
+-			ordering = bson.D{{Key: "createdAt", Value: 1}}
++			ordering = bson.D{{Key: "createdAt", Value: 1}, {Key: "_id", Value: 1}}
+ 		}
+ 		trending := path == "/api/social" && r.URL.Query().Get("mode") == "discussions"
+ 		offset := (pg - 1) * limit
+diff --git a/internal/controllers/http.go b/internal/controllers/http.go
+index cfbf14c..4caf1e7 100644
+--- a/internal/controllers/http.go
++++ b/internal/controllers/http.go
+@@ -9,6 +9,7 @@ import (
+ 	"go.mongodb.org/mongo-driver/v2/bson"
+ 	"go.mongodb.org/mongo-driver/v2/mongo"
+ 	"io"
++	"log/slog"
+ 	"net/http"
+ 	"strconv"
+ 	"strings"
+@@ -115,6 +116,9 @@ func (a *API) Wrap(fn Handler, access string) gin.HandlerFunc {
+ 		default:
+ 			p = problem{503, "FlickMate is temporarily unavailable. Please retry."}
+ 		}
++		if p.status >= 500 {
++			slog.Warn("request unavailable", "route", c.FullPath(), "method", r.Method, "status", p.status, "timeout", errors.Is(err, context.DeadlineExceeded))
++		}
+ 		c.JSON(p.status, M{"error": p.message})
+ 	}
+ }
+diff --git a/internal/controllers/library.go b/internal/controllers/library.go
+index 45e8376..b2277cc 100644
+--- a/internal/controllers/library.go
++++ b/internal/controllers/library.go
+@@ -187,7 +187,7 @@ func (a *API) Library(r *http.Request, id ID) (any, error) {
+ func (a *API) Reminders(r *http.Request, id ID) (any, error) {
+ 	ctx := r.Context()
+ 	if r.Method == "GET" {
+-		rows, e := repository.Find[M](ctx, a.DB, "ReleaseReminder", M{"userId": id}, options.Find().SetSort(M{"due": 1}).SetLimit(200))
++		rows, e := repository.Find[M](ctx, a.DB, "ReleaseReminder", M{"userId": id}, options.Find().SetSort(bson.D{{Key: "due", Value: 1}, {Key: "_id", Value: 1}}).SetLimit(200))
+ 		for _, row := range rows {
+ 			row["id"] = row["_id"]
+ 		}
+diff --git a/internal/controllers/moderation.go b/internal/controllers/moderation.go
+index 2795651..ec49bbe 100644
+--- a/internal/controllers/moderation.go
++++ b/internal/controllers/moderation.go
+@@ -27,7 +27,7 @@ func (a *API) Reports(r *http.Request, id ID) (any, error) {
+ 	if e != nil {
+ 		return nil, e
+ 	}
+-	reports, e := repository.Find[M](ctx, a.DB, "ReviewReport", M{}, options.Find().SetSort(M{"createdAt": -1}).SetSkip(int64(pg-1)*20).SetLimit(20))
++	reports, e := repository.Find[M](ctx, a.DB, "ReviewReport", M{}, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}).SetSkip(int64(pg-1)*20).SetLimit(20))
+ 	if e != nil {
+ 		return nil, e
+ 	}
+diff --git a/internal/controllers/polls.go b/internal/controllers/polls.go
+index 9bcc998..b9aa10b 100644
+--- a/internal/controllers/polls.go
++++ b/internal/controllers/polls.go
+@@ -27,7 +27,7 @@ func (a *API) Polls(r *http.Request, id ID) (any, error) {
+ 		if e != nil {
+ 			return nil, e
+ 		}
+-		rows, e := repository.Find[M](ctx, a.DB, "Poll", filter, options.Find().SetSort(M{"createdAt": -1}).SetSkip(int64(pg-1)*10).SetLimit(10))
++		rows, e := repository.Find[M](ctx, a.DB, "Poll", filter, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}).SetSkip(int64(pg-1)*10).SetLimit(10))
+ 		if e != nil {
+ 			return nil, e
+ 		}
+@@ -160,17 +160,17 @@ func (a *API) Community(r *http.Request, id ID) (any, error) {
+ 	ctx := r.Context()
+ 	name := "Badge"
+ 	filter := M{}
+-	opt := options.Find().SetSort(M{"name": 1}).SetLimit(20).SetSkip(int64(pg-1) * 20)
++	opt := options.Find().SetSort(bson.D{{Key: "name", Value: 1}, {Key: "_id", Value: 1}}).SetLimit(20).SetSkip(int64(pg-1) * 20)
+ 	switch r.URL.Path {
+ 	case "/api/leaderboard":
+ 		name = "User"
+-		opt.SetProjection(M{"username": 1, "image": 1, "name": 1, "points": 1, "level": 1}).SetSort(M{"points": -1})
++		opt.SetProjection(M{"username": 1, "image": 1, "name": 1, "points": 1, "level": 1}).SetSort(bson.D{{Key: "points", Value: -1}, {Key: "_id", Value: -1}})
+ 		if days := map[string]int{"week": 7, "month": 30}[r.URL.Query().Get("timeframe")]; days > 0 {
+ 			filter["lastActive"] = M{"$gte": time.Now().AddDate(0, 0, -days)}
+ 		}
+ 	case "/api/quiz":
+ 		name = "Quiz"
+-		opt.SetProjection(M{"title": 1, "topic": 1, "createdAt": 1}).SetSort(M{"createdAt": -1})
++		opt.SetProjection(M{"title": 1, "topic": 1, "createdAt": 1}).SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}})
+ 	}
+ 	total, e := a.DB.Collection(name).CountDocuments(ctx, filter)
+ 	if e != nil {
+diff --git a/internal/controllers/profile.go b/internal/controllers/profile.go
+index ec753e1..4b598ea 100644
+--- a/internal/controllers/profile.go
++++ b/internal/controllers/profile.go
+@@ -201,7 +201,7 @@ func (a *API) badges(ctx context.Context, id ID, award bool) (M, error) {
+ 		Points, Streak int
+ 		Created        time.Time `bson:"createdAt"`
+ 	}
+-	if e = a.DB.Collection("User").FindOne(ctx, M{"_id": id}).Decode(&user); e != nil {
++	if e = a.DB.Collection("User").FindOne(ctx, M{"_id": id}, options.FindOne().SetProjection(M{"points": 1, "streak": 1, "createdAt": 1})).Decode(&user); e != nil {
+ 		return nil, e
+ 	}
+ 	counts := map[string]int{"points": user.Points, "streak": user.Streak}
+diff --git a/internal/controllers/providers_test.go b/internal/controllers/providers_test.go
+index bfb6c15..5c1ddb7 100644
+--- a/internal/controllers/providers_test.go
++++ b/internal/controllers/providers_test.go
+@@ -111,6 +111,20 @@ func TestIntegrations(t *testing.T) {
+ 	if v, e := status(receipt); e != nil || v.(M)["status"] != "queued" {
+ 		t.Fatal("missing queued receipt", v, e)
+ 	}
++	jobs := db.Collection("DeliveryJob")
++	jobID := M{"_id": "contact:" + digest(receipt)}
++	if _, err := jobs.UpdateOne(ctx, jobID, M{"$set": M{"attempts": 1, "lease": bson.NewObjectID()}}); err != nil {
++		t.Fatal(err)
++	}
++	if v, err := status(receipt); err != nil || v.(M)["status"] != "queued" {
++		t.Fatal("first send is still in flight", v, err)
++	}
++	if _, err := jobs.UpdateOne(ctx, jobID, M{"$unset": M{"lease": ""}}); err != nil {
++		t.Fatal(err)
++	}
++	if v, err := status(receipt); err != nil || v.(M)["status"] != "retrying" {
++		t.Fatal("first retry", v, err)
++	}
+ 	for _, failed := range []bool{false, true} {
+ 		_, e = db.Collection("DeliveryJob").UpdateOne(ctx, M{"_id": "contact:" + digest(receipt)}, M{"$set": M{"failed": failed}})
+ 		if e != nil {
+@@ -127,6 +141,9 @@ func TestIntegrations(t *testing.T) {
+ 	api.Stripe = Stripe{Secret: "sk_test_local", Signing: "whsec_local", Origin: "http://localhost:4100"}
+ 	const paid = `{"id":"cs_test_fixture","metadata":{"type":"donation","platform":"FlickMate"},"mode":"payment","currency":"inr","amount_total":5000,"customer_email":"donor@example.org","payment_status":"paid"}`
+ 	api.Stripe.Client = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
++		if r.Method == "GET" && r.URL.Path == "/v1/checkout/sessions/cs_test_fixture" {
++			return response(paid), nil
++		}
+ 		if r.FormValue("line_items[0][price_data][unit_amount]") != "5000" || r.Header.Get("Idempotency-Key") == "" {
+ 			t.Error("bad checkout form")
+ 		}
+@@ -157,6 +174,12 @@ func TestIntegrations(t *testing.T) {
+ 			t.Fatal(coll, got, e)
+ 		}
+ 	}
++	if conf, err := api.PaymentConfig(nil, ID{}); err != nil || conf.(M)["enabled"] != true || conf.(M)["test"] != true {
++		t.Fatal("payment config", err)
++	}
++	if msg, err := api.PaymentReturn(httptest.NewRequest("GET", "/api/payments/return?session_id=cs_test_fixture", nil), ID{}); err != nil || !strings.Contains(string(msg.(BrowserText)), "Thank you") {
++		t.Fatal("confirmation failed", err)
++	}
+ 	count("Donation", 1)
+ 	count("DeliveryJob", 2)
+ 	req := httptest.NewRequest("POST", "/api/devices", strings.NewReader(`{"token":"ExpoPushToken[fixture_token]"}`))
+@@ -174,13 +197,16 @@ func TestIntegrations(t *testing.T) {
+ 		}
+ 	}
+ 	count("DeliveryJob", 3)
++	workerCtx, stopWorker := context.WithCancel(ctx)
++	defer stopWorker()
+ 	api.Delivery.HTTP = &http.Client{Transport: roundTrip(func(r *http.Request) (*http.Response, error) {
+ 		if strings.HasSuffix(r.URL.Path, "/send") {
++			stopWorker() // shutdown between the provider response and the lease write
+ 			return response(`{"data":{"status":"ok","id":"receipt"}}`), nil
+ 		}
+ 		return response(`{"data":{"receipt":{"status":"error","details":{"error":"DeviceNotRegistered"}}}}`), nil
+ 	})}
+-	if !api.work(ctx, []string{"push"}) {
++	if !api.work(workerCtx, []string{"push"}) {
+ 		t.Fatal("push not claimed")
+ 	}
+ 	update, e := db.Collection("DeliveryJob").UpdateOne(ctx, M{"receipt": "receipt"}, M{"$set": M{"next": time.Now().Add(-time.Minute)}}, options.UpdateOne())
+@@ -191,6 +217,15 @@ func TestIntegrations(t *testing.T) {
+ 		t.Fatal("receipt not checked")
+ 	}
+ 	count("PushDevice", 0)
++	done := make(chan struct{})
++	stopped, cancelWorker := context.WithCancel(ctx)
++	cancelWorker()
++	go func() { defer close(done); api.RunDelivery(stopped) }()
++	select {
++	case <-done:
++	case <-time.After(3 * time.Second):
++		t.Fatal("delivery workers did not stop")
++	}
+ 	movieID, sid := bson.NewObjectID(), bson.NewObjectID()
+ 	_, e = db.Collection("Movie").InsertOne(ctx, M{"_id": movieID, "tmdbId": 101, "title": "Upcoming"})
+ 	if e != nil {
+diff --git a/internal/controllers/reviews.go b/internal/controllers/reviews.go
+index d52bb80..9e45c2b 100644
+--- a/internal/controllers/reviews.go
++++ b/internal/controllers/reviews.go
+@@ -444,7 +444,7 @@ func (a *API) Comments(r *http.Request, id ID) (any, error) {
+ 		_, e = a.DB.Collection("Comment").InsertOne(ctx, M{"reviewId": rid, "userId": id, "content": strings.TrimSpace(b.Content), "createdAt": time.Now(), "updatedAt": time.Now()})
+ 		return ok, e
+ 	}
+-	rows, e := repository.Find[M](ctx, a.DB, "Comment", M{"reviewId": rid}, options.Find().SetSort(M{"createdAt": -1}).SetLimit(50))
++	rows, e := repository.Find[M](ctx, a.DB, "Comment", M{"reviewId": rid}, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}).SetLimit(50))
+ 	if e != nil {
+ 		return nil, e
+ 	}
+diff --git a/internal/controllers/schedule.go b/internal/controllers/schedule.go
+index b2c0149..ceaf377 100644
+--- a/internal/controllers/schedule.go
++++ b/internal/controllers/schedule.go
+@@ -60,7 +60,7 @@ func (a *API) schedulePage(r *http.Request) (any, error) {
+ 	if total == 0 {
+ 		return M{"items": []M{}, "pages": 0}, nil
+ 	}
+-	rows, e := repository.Find[M](ctx, a.DB, "StreamingAvailability", where, options.Find().SetSort(M{"availableFrom": 1}).SetSkip(int64(pg-1)*20).SetLimit(20))
++	rows, e := repository.Find[M](ctx, a.DB, "StreamingAvailability", where, options.Find().SetSort(bson.D{{Key: "availableFrom", Value: 1}, {Key: "_id", Value: 1}}).SetSkip(int64(pg-1)*20).SetLimit(20))
+ 	if e != nil {
+ 		return nil, e
+ 	}
+diff --git a/internal/controllers/social.go b/internal/controllers/social.go
+index cc4aa68..779401c 100644
+--- a/internal/controllers/social.go
++++ b/internal/controllers/social.go
+@@ -156,7 +156,7 @@ func (a *API) Social(r *http.Request, id ID) (any, error) {
+ 	if mode == "following" {
+ 		from, to = to, from
+ 	}
+-	rows, e := repository.Find[M](ctx, a.DB, "Follow", M{from: owner}, options.Find().SetSort(M{"createdAt": -1}).SetSkip(int64(pg-1)*12).SetLimit(12))
++	rows, e := repository.Find[M](ctx, a.DB, "Follow", M{from: owner}, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}).SetSkip(int64(pg-1)*12).SetLimit(12))
+ 	if e != nil {
+ 		return nil, e
+ 	}
+diff --git a/internal/controllers/support.go b/internal/controllers/support.go
+index fa23fc8..3bb4201 100644
+--- a/internal/controllers/support.go
++++ b/internal/controllers/support.go
+@@ -191,8 +191,9 @@ func (a *API) ContactStatus(r *http.Request, _ ID) (any, error) {
+ 	var row struct {
+ 		Failed   *bool
+ 		Attempts int
++		Lease    *bson.ObjectID
+ 	}
+-	e := a.DB.Collection("DeliveryJob").FindOne(r.Context(), M{"_id": "contact:" + digest(b.Receipt), "kind": "mail"}, options.FindOne().SetProjection(M{"failed": 1, "attempts": 1})).Decode(&row)
++	e := a.DB.Collection("DeliveryJob").FindOne(r.Context(), M{"_id": "contact:" + digest(b.Receipt), "kind": "mail"}, options.FindOne().SetProjection(M{"failed": 1, "attempts": 1, "lease": 1})).Decode(&row)
+ 	if e != nil {
+ 		return nil, e
+ 	}
+@@ -203,7 +204,7 @@ func (a *API) ContactStatus(r *http.Request, _ ID) (any, error) {
+ 		} else {
+ 			status = "accepted"
+ 		}
+-	} else if row.Attempts > 1 {
++	} else if row.Attempts > 1 || (row.Attempts == 1 && row.Lease == nil) {
+ 		status = "retrying"
+ 	}
+ 	return M{"status": status}, nil
+diff --git a/internal/middleware/http.go b/internal/middleware/http.go
+index 3e9d9db..d2ae285 100644
+--- a/internal/middleware/http.go
++++ b/internal/middleware/http.go
+@@ -16,9 +16,11 @@ type bucket struct {
+ }
+ 
+ func Protect(origins string) gin.HandlerFunc {
+-	allowed := map[string]bool{"http://localhost:8081": true, "http://127.0.0.1:8081": true, "http://localhost:8082": true, "http://127.0.0.1:8082": true}
++	allowed := map[string]bool{}
+ 	for _, o := range strings.Split(origins, ",") {
+-		allowed[strings.TrimSpace(o)] = true
++		if origin := strings.TrimSpace(o); origin != "" {
++			allowed[origin] = true
++		}
+ 	}
+ 	clients := map[string]*bucket{}
+ 	var mu sync.Mutex
+diff --git a/internal/middleware/http_test.go b/internal/middleware/http_test.go
+new file mode 100644
+index 0000000..0ba5966
+--- /dev/null
++++ b/internal/middleware/http_test.go
+@@ -0,0 +1,30 @@
++package middleware
++
++import (
++	"github.com/gin-gonic/gin"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestPreviewOrigins(t *testing.T) {
++	const local = "http://localhost:8081"
++	for _, tc := range []struct{ origins, origin, expected string }{
++		{"", local, ""}, {local, local, local}, {" https://web.example , " + local, local, local}, {local, "", ""}, {local, "https://web.example", ""},
++	} {
++		h := gin.New()
++		h.Use(Protect(tc.origins))
++		h.GET("/ping", func(c *gin.Context) { c.Status(200) })
++		for _, method := range []string{http.MethodGet, http.MethodOptions} {
++			w := httptest.NewRecorder()
++			r := httptest.NewRequest(method, "/ping", nil)
++			if tc.origin != "" {
++				r.Header.Set("Origin", tc.origin)
++			}
++			h.ServeHTTP(w, r)
++			if got := w.Header().Get("Access-Control-Allow-Origin"); got != tc.expected || w.Code != map[string]int{"GET": 200, "OPTIONS": 204}[method] {
++				t.Fatalf("%+v %s: %q, %d", tc, method, got, w.Code)
++			}
++		}
++	}
++}
+diff --git a/internal/routes/api_test.go b/internal/routes/api_test.go
+index 5b6c093..ff6a01e 100644
+--- a/internal/routes/api_test.go
++++ b/internal/routes/api_test.go
+@@ -7,7 +7,9 @@ import (
+ 	"flickmate-go/internal/repository"
+ 	"flickmate-go/internal/routes"
+ 	"flickmate-go/internal/services"
++	"fmt"
+ 	"go.mongodb.org/mongo-driver/v2/bson"
++	"go.mongodb.org/mongo-driver/v2/mongo"
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
+@@ -18,7 +20,7 @@ import (
+ )
+ 
+ func TestHTTP(t *testing.T) {
+-	h := routes.New(&controllers.API{Catalog: services.NewCatalog("")}, "")
++	h := routes.New(&controllers.API{Catalog: services.NewCatalog("")}, "http://localhost:8082")
+ 	for _, test := range []struct {
+ 		path   string
+ 		status int
+@@ -188,6 +190,35 @@ func TestMobile(t *testing.T) {
+ 			t.Fatal("quiz points mismatch")
+ 		}
+ 	}
++	rotated := call("POST", "auth/change-password", b, "{\"currentPassword\":\"local-only-1\",\"password\":\"local-only-2\"}", 200)["token"].(string)
++	call("GET", "auth/session", b, "", 401)
++	call("GET", "auth/session", rotated, "", 200)
++	checkLeaderboardPages(t, ctx, db, call)
+ 	call("POST", "auth/logout", a, "{}", 200)
+ 	call("GET", "auth/session", a, "", 401)
+ }
++
++func checkLeaderboardPages(t *testing.T, ctx context.Context, db *mongo.Database, call func(string, string, string, string, int) map[string]any) {
++	t.Helper()
++	var ids []bson.ObjectID
++	for i := 0; i < 21; i++ {
++		id := bson.NewObjectID()
++		ids = append(ids, id)
++		name := fmt.Sprintf("ranking%d", i)
++		if _, err := db.Collection("User").InsertOne(ctx, bson.M{"_id": id, "name": name, "username": name, "email": name + "@example.org", "points": 100000}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	for page := 1; page <= 2; page++ {
++		rows := call("GET", fmt.Sprintf("leaderboard?page=%d", page), "", "", 200)["data"].([]any)
++		want := min(20, 21-(page-1)*20)
++		if len(rows) < want {
++			t.Fatal("missing leaderboard rows")
++		}
++		for i := 0; i < want; i++ {
++			if rows[i].(map[string]any)["id"] != ids[20-(page-1)*20-i].Hex() {
++				t.Fatal("unstable tie order")
++			}
++		}
++	}
++}
+diff --git a/internal/routes/observability_test.go b/internal/routes/observability_test.go
+new file mode 100644
+index 0000000..80a4348
+--- /dev/null
++++ b/internal/routes/observability_test.go
+@@ -0,0 +1,26 @@
++package routes_test
++
++import (
++	"bytes"
++	"flickmate-go/internal/controllers"
++	"flickmate-go/internal/routes"
++	"flickmate-go/internal/services"
++	"log/slog"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++func TestServiceLogFields(t *testing.T) {
++	var log bytes.Buffer
++	old := slog.Default()
++	slog.SetDefault(slog.New(slog.NewJSONHandler(&log, nil)))
++	defer slog.SetDefault(old)
++	router := routes.New(&controllers.API{Catalog: services.NewCatalog("")}, "")
++	w := httptest.NewRecorder()
++	r := httptest.NewRequest("GET", "/api/movies/11?label=fixture-value", nil)
++	router.ServeHTTP(w, r)
++	if w.Code != 503 || !strings.Contains(log.String(), "/api/movies/:id") || strings.Contains(log.String(), "fixture-value") {
++		t.Fatal("expected a route template and status only")
++	}
++}
+diff --git a/internal/routes/quiz_test.go b/internal/routes/quiz_test.go
+index 259bbea..4f68af8 100644
+--- a/internal/routes/quiz_test.go
++++ b/internal/routes/quiz_test.go
+@@ -48,6 +48,8 @@ func (fixture *quizFixture) RoundTrip(r *http.Request) (*http.Response, error) {
+ 			body = `{"results":[` + body + `]}`
+ 		case "/3/movie/12":
+ 			body = sparse
++		case "/3/discover/movie":
++			body = `{"results":[` + movie + `]}`
+ 		case "/3/movie/11":
+ 		case "/3/search/person":
+ 			body = `{"results":[{"name":"Jo","id":23}]}`
+@@ -94,6 +96,12 @@ func TestQuizGeneration(t *testing.T) {
+ 		}
+ 		return data
+ 	}
++	if insight := call("POST", "insight", "{\"id\":11,\"type\":\"movie\"}", 200); insight["source"] != "tmdb" {
++		t.Fatal("catalog insight fallback missing")
++	}
++	if picks := call("POST", "recommendations", "{}", 200); len(picks["data"].(map[string]any)["recommendations"].([]any)) != 1 {
++		t.Fatal("recommendation fallback missing")
++	}
+ 	token = call("POST", "auth/register", `{"name":"Test","username":"tester","email":"test@example.org","password":"local-only-1"}`, 200)["token"].(string)
+ 	for i, input := range []string{`{"topic":"Test movie","type":"movie"}`, `{"topic":"Jo","type":"actor"}`} {
+ 		if i == 1 {
+diff --git a/internal/routes/routes.go b/internal/routes/routes.go
+index 23da297..4a60dd0 100644
+--- a/internal/routes/routes.go
++++ b/internal/routes/routes.go
+@@ -5,6 +5,7 @@ import (
+ 	"flickmate-go/internal/middleware"
+ 	"github.com/gin-gonic/gin"
+ 	"io"
++	"log/slog"
+ 
+ 	"strings"
+ )
+@@ -13,7 +14,10 @@ func New(a *controllers.API, origins string) *gin.Engine {
+ 	engine := gin.New()
+ 	engine.RedirectTrailingSlash = false
+ 	_ = engine.SetTrustedProxies(nil)
+-	engine.Use(gin.CustomRecoveryWithWriter(io.Discard, func(c *gin.Context, _ any) { c.AbortWithStatusJSON(500, gin.H{"error": "Internal server error."}) }), middleware.Protect(origins))
++	engine.Use(gin.CustomRecoveryWithWriter(io.Discard, func(c *gin.Context, _ any) {
++		slog.Error("handler recovered", "route", c.FullPath(), "method", c.Request.Method)
++		c.AbortWithStatusJSON(500, gin.H{"error": "Internal server error."})
++	}), middleware.Protect(origins))
+ 	api := engine.Group("/api")
+ 	bind := func(access string, handler controllers.Handler, patterns ...string) {
+ 		handle := a.Wrap(handler, access)
+diff --git a/internal/services/catalog.go b/internal/services/catalog.go
+index 222391a..fcc4a91 100644
+--- a/internal/services/catalog.go
++++ b/internal/services/catalog.go
+@@ -40,10 +40,13 @@ type Catalog struct {
+ }
+ 
+ func NewCatalog(key string) *Catalog {
+-	return &Catalog{base: "https://api.tmdb.org/3", key: key, http: &http.Client{Timeout: 10 * time.Second}, cache: map[string]entry{}, slots: make(chan struct{}, 12)}
++	return &Catalog{base: "https://api.tmdb.org/3", key: key, http: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, cache: map[string]entry{}, slots: make(chan struct{}, 12)}
+ }
+ func (c *Catalog) Configured() bool { return c.key != "" }
+ func (c *Catalog) get(ctx context.Context, path string, q url.Values, out any) error {
++	if err := ctx.Err(); err != nil {
++		return err
++	}
+ 	if c.key == "" {
+ 		return unavailable
+ 	}
+diff --git a/internal/services/regional.go b/internal/services/regional.go
+index c0433cf..65200af 100644
+--- a/internal/services/regional.go
++++ b/internal/services/regional.go
+@@ -19,6 +19,9 @@ func (c *Catalog) regional(ctx context.Context, items []Object, region, mode, st
+ 	var group errgroup.Group
+ 	group.SetLimit(5)
+ 	for index, item := range items {
++		if ctx.Err() != nil {
++			break
++		}
+ 		group.Go(func() error {
+ 			var dates result
+ 			if err := c.get(ctx, fmt.Sprintf("/movie/%d/release_dates", num(item["id"])), url.Values{}, &dates); err != nil {
+@@ -50,6 +53,9 @@ func (c *Catalog) regional(ctx context.Context, items []Object, region, mode, st
+ 		})
+ 	}
+ 	_ = group.Wait()
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
+ 	if responses.Load() == 0 {
+ 		return nil, unavailable
+ 	}
+diff --git a/internal/services/regional_test.go b/internal/services/regional_test.go
+new file mode 100644
+index 0000000..89f18e5
+--- /dev/null
++++ b/internal/services/regional_test.go
+@@ -0,0 +1,42 @@
++package services
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++)
++
++func TestRegionalCalendar(t *testing.T) {
++	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		day := 7
++		if r.URL.Path == "/movie/2/release_dates" {
++			day = 3
++		}
++		fmt.Fprintf(w, `{"results":[{"iso_3166_1":"IN","release_dates":[{"type":4,"release_date":"2027-01-%02d"},{"type":2,"release_date":"2027-01-01"}]}]}`, day)
++	}))
++	defer s.Close()
++	c := NewCatalog("fixture")
++	c.base = s.URL
++	items := []Object{{"id": float64(1)}, {"id": float64(2)}}
++	rows, err := c.regional(context.Background(), items, "IN", "digital", "2027-01-01", "2027-01-20")
++	if err != nil || len(rows) != 2 || rows[0]["releaseDate"] != "2027-01-03" || rows[1]["releaseDate"] != "2027-01-07" {
++		t.Fatal(rows, err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	if _, err := c.regional(ctx, items, "IN", "digital", "2027-01-01", "2027-01-20"); !errors.Is(err, context.Canceled) {
++		t.Fatal(err)
++	}
++	if err := c.get(ctx, "/movie/1/release_dates", nil, &result{}); !errors.Is(err, context.Canceled) {
++		t.Fatal(err)
++	}
++}
++func TestCatalogRedirectPolicy(t *testing.T) {
++	c := NewCatalog("fixture")
++	if c.http.CheckRedirect == nil || c.http.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
++		t.Fatal("unexpected redirect policy")
++	}
++}
+diff --git a/scripts/start-android.ps1 b/scripts/start-android.ps1
+index 35a7778..666e3eb 100644
+--- a/scripts/start-android.ps1
++++ b/scripts/start-android.ps1
+@@ -3,11 +3,12 @@ $ErrorActionPreference = 'Stop'
+ $adb = Join-Path $env:LOCALAPPDATA 'Android/Sdk/platform-tools/adb.exe'
+ if (-not (Test-Path -LiteralPath $adb)) { $adb = (Get-Command adb -ErrorAction Stop).Source }
+ $previous = @{}
+-foreach ($name in 'DATABASE_URL','LISTEN_ADDR','INIT_INDEXES','PUSH_ENABLED','GOOGLE_REDIRECT_URI','PAYMENT_RETURN_ORIGIN') {
++foreach ($name in 'ALLOWED_ORIGINS','DATABASE_URL','LISTEN_ADDR','INIT_INDEXES','PUSH_ENABLED','GOOGLE_REDIRECT_URI','PAYMENT_RETURN_ORIGIN') {
+     $previous[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+ }
+ Push-Location (Join-Path $PSScriptRoot '..')
+ try {
++    $env:ALLOWED_ORIGINS = 'http://localhost:8081,http://127.0.0.1:8081,http://localhost:8082,http://127.0.0.1:8082'
+     $env:DATABASE_URL = 'mongodb://127.0.0.1:27018/flickmate_go?replicaSet=flickmate'
+     $env:LISTEN_ADDR = '127.0.0.1:4100'
+     $env:INIT_INDEXES = 'true'
+diff --git a/scripts/start-local.ps1 b/scripts/start-local.ps1
+index 8bff127..702498b 100644
+--- a/scripts/start-local.ps1
++++ b/scripts/start-local.ps1
+@@ -12,6 +12,7 @@ if (-not (Get-NetTCPConnection -LocalPort 27018 -State Listen -ErrorAction Silen
+ }
+ 
+ $settings = @{
++    ALLOWED_ORIGINS = 'http://localhost:8081,http://127.0.0.1:8081,http://localhost:8082,http://127.0.0.1:8082'
+     DATABASE_URL = 'mongodb://127.0.0.1:27018/flickmate_go?replicaSet=flickmate'
+     LISTEN_ADDR = '127.0.0.1:3000'
+     INIT_INDEXES = 'true'

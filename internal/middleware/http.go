@@ -16,9 +16,11 @@ type bucket struct {
 }
 
 func Protect(origins string) gin.HandlerFunc {
-	allowed := map[string]bool{"http://localhost:8081": true, "http://localhost:8082": true, "http://127.0.0.1:8082": true}
+	allowed := map[string]bool{}
 	for _, o := range strings.Split(origins, ",") {
-		allowed[strings.TrimSpace(o)] = true
+		if origin := strings.TrimSpace(o); origin != "" {
+			allowed[origin] = true
+		}
 	}
 	clients := map[string]*bucket{}
 	var mu sync.Mutex

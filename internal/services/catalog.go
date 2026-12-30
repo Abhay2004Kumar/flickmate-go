@@ -40,10 +40,13 @@ type Catalog struct {
 }
 
 func NewCatalog(key string) *Catalog {
-	return &Catalog{base: "https://api.tmdb.org/3", key: key, http: &http.Client{Timeout: 10 * time.Second}, cache: map[string]entry{}, slots: make(chan struct{}, 12)}
+	return &Catalog{base: "https://api.tmdb.org/3", key: key, http: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, cache: map[string]entry{}, slots: make(chan struct{}, 12)}
 }
 func (c *Catalog) Configured() bool { return c.key != "" }
 func (c *Catalog) get(ctx context.Context, path string, q url.Values, out any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if c.key == "" {
 		return unavailable
 	}

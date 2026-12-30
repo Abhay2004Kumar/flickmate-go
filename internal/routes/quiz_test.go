@@ -48,6 +48,8 @@ func (fixture *quizFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 			body = `{"results":[` + body + `]}`
 		case "/3/movie/12":
 			body = sparse
+		case "/3/discover/movie":
+			body = `{"results":[` + movie + `]}`
 		case "/3/movie/11":
 		case "/3/search/person":
 			body = `{"results":[{"name":"Jo","id":23}]}`
@@ -93,6 +95,12 @@ func TestQuizGeneration(t *testing.T) {
 			t.Fatalf("%s %s got HTTP %d expected %d", method, path, w.Code, status)
 		}
 		return data
+	}
+	if insight := call("POST", "insight", "{\"id\":11,\"type\":\"movie\"}", 200); insight["source"] != "tmdb" {
+		t.Fatal("catalog insight fallback missing")
+	}
+	if picks := call("POST", "recommendations", "{}", 200); len(picks["data"].(map[string]any)["recommendations"].([]any)) != 1 {
+		t.Fatal("recommendation fallback missing")
 	}
 	token = call("POST", "auth/register", `{"name":"Test","username":"tester","email":"test@example.org","password":"local-only-1"}`, 200)["token"].(string)
 	for i, input := range []string{`{"topic":"Test movie","type":"movie"}`, `{"topic":"Jo","type":"actor"}`} {

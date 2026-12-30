@@ -187,7 +187,7 @@ func (a *API) Library(r *http.Request, id ID) (any, error) {
 func (a *API) Reminders(r *http.Request, id ID) (any, error) {
 	ctx := r.Context()
 	if r.Method == "GET" {
-		rows, e := repository.Find[M](ctx, a.DB, "ReleaseReminder", M{"userId": id}, options.Find().SetSort(M{"due": 1}).SetLimit(200))
+		rows, e := repository.Find[M](ctx, a.DB, "ReleaseReminder", M{"userId": id}, options.Find().SetSort(bson.D{{Key: "due", Value: 1}, {Key: "_id", Value: 1}}).SetLimit(200))
 		for _, row := range rows {
 			row["id"] = row["_id"]
 		}

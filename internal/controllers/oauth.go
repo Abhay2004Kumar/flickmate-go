@@ -55,7 +55,8 @@ func (g *Google) validReturn(target string) bool {
 		return false
 	}
 	switch target {
-	case "exp://127.0.0.1:8082/--/auth/google", "exp://localhost:8082/--/auth/google", "http://localhost:8082/", "http://127.0.0.1:8082/":
+	case "exp://127.0.0.1:8081/--/auth/google", "exp://localhost:8081/--/auth/google", "http://localhost:8081/", "http://127.0.0.1:8081/",
+		"exp://127.0.0.1:8082/--/auth/google", "exp://localhost:8082/--/auth/google", "http://localhost:8082/", "http://127.0.0.1:8082/":
 		return true
 	}
 	return false
@@ -80,8 +81,14 @@ func (a *API) OAuth(r *http.Request, _ ID) (any, error) {
 	switch r.URL.Path {
 	case "/api/auth/google/start":
 		var start struct{ ReturnTo string }
-		if decode(r, &start) != nil || !a.Google.validReturn(start.ReturnTo) {
-			return nil, bad
+		if decode(r, &start) != nil {
+			return nil, problem{400, "Could not start Google sign-in. Please try again."}
+		}
+		if !a.Google.validReturn(start.ReturnTo) {
+			if a.Google.Config.RedirectURL == LocalGoogleCallback {
+				return nil, problem{400, "For local Google sign-in, open Expo on localhost port 8081 or 8082."}
+			}
+			return nil, problem{400, "This server requires the installed FlickMate app for Google sign-in."}
 		}
 		state, ticket, nonce, verifier := oauth2.GenerateVerifier(), oauth2.GenerateVerifier(), oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
 		_, e := attempts.InsertOne(ctx, M{"_id": digest(state), "ticket": digest(ticket), "returnto": start.ReturnTo, "nonce": nonce, "verifier": verifier, "expires": time.Now().Add(5 * time.Minute)})

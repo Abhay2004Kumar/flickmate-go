@@ -24,6 +24,20 @@ import (
 	"github.com/joho/godotenv"
 )
 
+func listenAddress(addr, port string) (string, error) {
+	if addr != "" {
+		return addr, nil
+	}
+	if port == "" {
+		return "127.0.0.1:4100", nil
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", errors.New("invalid PORT")
+	}
+	return net.JoinHostPort("0.0.0.0", strconv.Itoa(n)), nil
+}
+
 func main() {
 	if err := godotenv.Load(); err != nil && !os.IsNotExist(err) {
 		log.Fatal("Cannot parse .env")
@@ -31,9 +45,9 @@ func main() {
 	if os.Getenv("GIN_MODE") == "" {
 		gin.SetMode(gin.ReleaseMode)
 	}
-	addr := os.Getenv("LISTEN_ADDR")
-	if addr == "" {
-		addr = "127.0.0.1:4100"
+	addr, err := listenAddress(os.Getenv("LISTEN_ADDR"), os.Getenv("PORT"))
+	if err != nil {
+		log.Fatal(err)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -42,7 +56,13 @@ func main() {
 		log.Fatal("Invalid MongoDB configuration. Include a database name in DATABASE_URL.")
 	}
 	if db != nil {
-		defer db.Client().Disconnect(context.Background())
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := db.Client().Disconnect(closeCtx); err != nil {
+				log.Print("MongoDB disconnect incomplete")
+			}
+		}()
 		if os.Getenv("INIT_INDEXES") == "true" {
 			initCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 			err = repository.Indexes(initCtx, db)
@@ -64,10 +84,14 @@ func main() {
 	api.Delivery = controllers.Delivery{Firebase: controllers.NewFirebase(ctx, env("FIREBASE_PROJECT_ID"), env("FIREBASE_CLIENT_EMAIL"), env("FIREBASE_PRIVATE_KEY")), Port: port, SSL: env("SMTP_SECURE") == "true", Contact: env("CONTACT_RECIPIENT_EMAIL"), From: env("SMTP_FROM_EMAIL"), Host: env("SMTP_HOST"), User: env("SMTP_USER"), Password: env("SMTP_PASSWORD"), Push: env("PUSH_ENABLED") == "true", ExpoToken: env("EXPO_ACCESS_TOKEN")}
 	finished := make(chan struct{})
 	go func() { defer close(finished); api.RunDelivery(ctx) }()
-	server := &http.Server{Addr: addr, Handler: routes.New(api, os.Getenv("ALLOWED_ORIGINS")), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
+	router := routes.New(api, os.Getenv("ALLOWED_ORIGINS"))
+	server := &http.Server{Addr: addr, Handler: router, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	// A registered web client can use its existing loopback redirect over adb reverse.
 	// Bind only that callback, and only when the local URI was explicitly configured.
-	if api.Google != nil && api.Google.Config.RedirectURL == controllers.LocalGoogleCallback {
+	localGoogle := api.Google != nil && api.Google.Config.RedirectURL == controllers.LocalGoogleCallback
+	if localGoogle && (addr == "127.0.0.1:3000" || addr == "localhost:3000") {
+		router.GET("/api/auth/callback/google", api.Wrap(api.OAuth, "database"))
+	} else if localGoogle {
 		listener, err := net.Listen("tcp4", "127.0.0.1:3000")
 		if err != nil {
 			log.Print("Google sign-in disabled. The local callback requires free port 3000.")
@@ -90,7 +114,12 @@ func main() {
 		<-ctx.Done()
 		drain, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = server.Shutdown(drain)
+		if err := server.Shutdown(drain); err != nil {
+			log.Print("HTTP drain incomplete, closing remaining connections")
+			if closeErr := server.Close(); closeErr != nil {
+				log.Print("HTTP close incomplete")
+			}
+		}
 		close(done)
 	}()
 	log.Printf("FlickMate Go API listening on %s", addr)

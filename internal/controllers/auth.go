@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 	"golang.org/x/crypto/bcrypt"
 	"net/http"
 	"net/mail"
@@ -40,9 +41,9 @@ func (a *API) authenticate(r *http.Request) (ID, error) {
 	var s struct {
 		User ID `bson:"userId"`
 	}
-	e := a.DB.Collection("Session").FindOne(r.Context(), M{"sessionToken": digest(header[7:]), "expires": M{"$gt": time.Now()}}).Decode(&s)
+	e := a.DB.Collection("Session").FindOne(r.Context(), M{"sessionToken": digest(header[7:]), "expires": M{"$gt": time.Now()}}, options.FindOne().SetProjection(M{"userId": 1, "_id": 0})).Decode(&s)
 	if e == nil {
-		e = a.DB.Collection("User").FindOne(r.Context(), M{"_id": s.User}).Err()
+		e = a.DB.Collection("User").FindOne(r.Context(), M{"_id": s.User}, options.FindOne().SetProjection(M{"_id": 1})).Err()
 	}
 	if errors.Is(e, mongo.ErrNoDocuments) {
 		return ID{}, unauthorized
@@ -64,7 +65,7 @@ func (a *API) Auth(r *http.Request, id ID) (any, error) {
 	action := strings.TrimPrefix(r.URL.Path, "/api/auth/")
 	switch action {
 	case "session":
-		e := users.FindOne(ctx, M{"_id": id}).Decode(&user)
+		e := users.FindOne(ctx, M{"_id": id}, options.FindOne().SetProjection(M{"name": 1, "username": 1, "email": 1, "role": 1, "image": 1})).Decode(&user)
 		return M{"user": user}, e
 	case "logout":
 		session := digest(r.Header.Get("Authorization")[7:])

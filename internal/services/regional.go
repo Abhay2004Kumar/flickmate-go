@@ -19,6 +19,9 @@ func (c *Catalog) regional(ctx context.Context, items []Object, region, mode, st
 	var group errgroup.Group
 	group.SetLimit(5)
 	for index, item := range items {
+		if ctx.Err() != nil {
+			break
+		}
 		group.Go(func() error {
 			var dates result
 			if err := c.get(ctx, fmt.Sprintf("/movie/%d/release_dates", num(item["id"])), url.Values{}, &dates); err != nil {
@@ -50,6 +53,9 @@ func (c *Catalog) regional(ctx context.Context, items []Object, region, mode, st
 		})
 	}
 	_ = group.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if responses.Load() == 0 {
 		return nil, unavailable
 	}

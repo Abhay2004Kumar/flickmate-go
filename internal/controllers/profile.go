@@ -201,7 +201,7 @@ func (a *API) badges(ctx context.Context, id ID, award bool) (M, error) {
 		Points, Streak int
 		Created        time.Time `bson:"createdAt"`
 	}
-	if e = a.DB.Collection("User").FindOne(ctx, M{"_id": id}).Decode(&user); e != nil {
+	if e = a.DB.Collection("User").FindOne(ctx, M{"_id": id}, options.FindOne().SetProjection(M{"points": 1, "streak": 1, "createdAt": 1})).Decode(&user); e != nil {
 		return nil, e
 	}
 	counts := map[string]int{"points": user.Points, "streak": user.Streak}

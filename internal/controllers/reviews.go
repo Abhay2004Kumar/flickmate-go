@@ -444,7 +444,7 @@ func (a *API) Comments(r *http.Request, id ID) (any, error) {
 		_, e = a.DB.Collection("Comment").InsertOne(ctx, M{"reviewId": rid, "userId": id, "content": strings.TrimSpace(b.Content), "createdAt": time.Now(), "updatedAt": time.Now()})
 		return ok, e
 	}
-	rows, e := repository.Find[M](ctx, a.DB, "Comment", M{"reviewId": rid}, options.Find().SetSort(M{"createdAt": -1}).SetLimit(50))
+	rows, e := repository.Find[M](ctx, a.DB, "Comment", M{"reviewId": rid}, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}).SetLimit(50))
 	if e != nil {
 		return nil, e
 	}

@@ -60,7 +60,7 @@ func (a *API) schedulePage(r *http.Request) (any, error) {
 	if total == 0 {
 		return M{"items": []M{}, "pages": 0}, nil
 	}
-	rows, e := repository.Find[M](ctx, a.DB, "StreamingAvailability", where, options.Find().SetSort(M{"availableFrom": 1}).SetSkip(int64(pg-1)*20).SetLimit(20))
+	rows, e := repository.Find[M](ctx, a.DB, "StreamingAvailability", where, options.Find().SetSort(bson.D{{Key: "availableFrom", Value: 1}, {Key: "_id", Value: 1}}).SetSkip(int64(pg-1)*20).SetLimit(20))
 	if e != nil {
 		return nil, e
 	}

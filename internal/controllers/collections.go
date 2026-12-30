@@ -136,7 +136,7 @@ func (a *API) Collections(r *http.Request, id ID) (any, error) {
 		}
 		filter = M{"_id": cid, "$or": bson.A{M{"isPublic": true}, M{"userId": id}}}
 	}
-	rows, e := repository.Find[M](ctx, a.DB, "Collection", filter, options.Find().SetSort(M{"updatedAt": -1}).SetSkip(int64(pg-1)*24).SetLimit(24))
+	rows, e := repository.Find[M](ctx, a.DB, "Collection", filter, options.Find().SetSort(bson.D{{Key: "updatedAt", Value: -1}, {Key: "_id", Value: -1}}).SetSkip(int64(pg-1)*24).SetLimit(24))
 	if e != nil {
 		return nil, e
 	}

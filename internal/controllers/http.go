@@ -9,6 +9,7 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -114,6 +115,9 @@ func (a *API) Wrap(fn Handler, access string) gin.HandlerFunc {
 			p = problem{409, "Already exists."}
 		default:
 			p = problem{503, "FlickMate is temporarily unavailable. Please retry."}
+		}
+		if p.status >= 500 {
+			slog.Warn("request unavailable", "route", c.FullPath(), "method", r.Method, "status", p.status, "timeout", errors.Is(err, context.DeadlineExceeded))
 		}
 		c.JSON(p.status, M{"error": p.message})
 	}

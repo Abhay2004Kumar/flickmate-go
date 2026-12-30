@@ -7,7 +7,9 @@ import (
 	"flickmate-go/internal/repository"
 	"flickmate-go/internal/routes"
 	"flickmate-go/internal/services"
+	"fmt"
 	"go.mongodb.org/mongo-driver/v2/bson"
+	"go.mongodb.org/mongo-driver/v2/mongo"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,7 +20,7 @@ import (
 )
 
 func TestHTTP(t *testing.T) {
-	h := routes.New(&controllers.API{Catalog: services.NewCatalog("")}, "")
+	h := routes.New(&controllers.API{Catalog: services.NewCatalog("")}, "http://localhost:8082")
 	for _, test := range []struct {
 		path   string
 		status int
@@ -188,6 +190,35 @@ func TestMobile(t *testing.T) {
 			t.Fatal("quiz points mismatch")
 		}
 	}
+	rotated := call("POST", "auth/change-password", b, "{\"currentPassword\":\"local-only-1\",\"password\":\"local-only-2\"}", 200)["token"].(string)
+	call("GET", "auth/session", b, "", 401)
+	call("GET", "auth/session", rotated, "", 200)
+	checkLeaderboardPages(t, ctx, db, call)
 	call("POST", "auth/logout", a, "{}", 200)
 	call("GET", "auth/session", a, "", 401)
+}
+
+func checkLeaderboardPages(t *testing.T, ctx context.Context, db *mongo.Database, call func(string, string, string, string, int) map[string]any) {
+	t.Helper()
+	var ids []bson.ObjectID
+	for i := 0; i < 21; i++ {
+		id := bson.NewObjectID()
+		ids = append(ids, id)
+		name := fmt.Sprintf("ranking%d", i)
+		if _, err := db.Collection("User").InsertOne(ctx, bson.M{"_id": id, "name": name, "username": name, "email": name + "@example.org", "points": 100000}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for page := 1; page <= 2; page++ {
+		rows := call("GET", fmt.Sprintf("leaderboard?page=%d", page), "", "", 200)["data"].([]any)
+		want := min(20, 21-(page-1)*20)
+		if len(rows) < want {
+			t.Fatal("missing leaderboard rows")
+		}
+		for i := 0; i < want; i++ {
+			if rows[i].(map[string]any)["id"] != ids[20-(page-1)*20-i].Hex() {
+				t.Fatal("unstable tie order")
+			}
+		}
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"flickmate-go/internal/middleware"
 	"github.com/gin-gonic/gin"
 	"io"
+	"log/slog"
 
 	"strings"
 )
@@ -13,7 +14,10 @@ func New(a *controllers.API, origins string) *gin.Engine {
 	engine := gin.New()
 	engine.RedirectTrailingSlash = false
 	_ = engine.SetTrustedProxies(nil)
-	engine.Use(gin.CustomRecoveryWithWriter(io.Discard, func(c *gin.Context, _ any) { c.AbortWithStatusJSON(500, gin.H{"error": "Internal server error."}) }), middleware.Protect(origins))
+	engine.Use(gin.CustomRecoveryWithWriter(io.Discard, func(c *gin.Context, _ any) {
+		slog.Error("handler recovered", "route", c.FullPath(), "method", c.Request.Method)
+		c.AbortWithStatusJSON(500, gin.H{"error": "Internal server error."})
+	}), middleware.Protect(origins))
 	api := engine.Group("/api")
 	bind := func(access string, handler controllers.Handler, patterns ...string) {
 		handle := a.Wrap(handler, access)

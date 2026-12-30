@@ -156,7 +156,7 @@ func (a *API) Social(r *http.Request, id ID) (any, error) {
 	if mode == "following" {
 		from, to = to, from
 	}
-	rows, e := repository.Find[M](ctx, a.DB, "Follow", M{from: owner}, options.Find().SetSort(M{"createdAt": -1}).SetSkip(int64(pg-1)*12).SetLimit(12))
+	rows, e := repository.Find[M](ctx, a.DB, "Follow", M{from: owner}, options.Find().SetSort(bson.D{{Key: "createdAt", Value: -1}, {Key: "_id", Value: -1}}).SetSkip(int64(pg-1)*12).SetLimit(12))
 	if e != nil {
 		return nil, e
 	}

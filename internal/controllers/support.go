@@ -191,8 +191,9 @@ func (a *API) ContactStatus(r *http.Request, _ ID) (any, error) {
 	var row struct {
 		Failed   *bool
 		Attempts int
+		Lease    *bson.ObjectID
 	}
-	e := a.DB.Collection("DeliveryJob").FindOne(r.Context(), M{"_id": "contact:" + digest(b.Receipt), "kind": "mail"}, options.FindOne().SetProjection(M{"failed": 1, "attempts": 1})).Decode(&row)
+	e := a.DB.Collection("DeliveryJob").FindOne(r.Context(), M{"_id": "contact:" + digest(b.Receipt), "kind": "mail"}, options.FindOne().SetProjection(M{"failed": 1, "attempts": 1, "lease": 1})).Decode(&row)
 	if e != nil {
 		return nil, e
 	}
@@ -203,7 +204,7 @@ func (a *API) ContactStatus(r *http.Request, _ ID) (any, error) {
 		} else {
 			status = "accepted"
 		}
-	} else if row.Attempts > 1 {
+	} else if row.Attempts > 1 || (row.Attempts == 1 && row.Lease == nil) {
 		status = "retrying"
 	}
 	return M{"status": status}, nil

@@ -8,9 +8,11 @@ import (
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
 	"go.mongodb.org/mongo-driver/v2/mongo/options"
+	"golang.org/x/sync/errgroup"
 	"net/http"
 	"net/url"
 	"slices"
+	"sync"
 	"time"
 )
 
@@ -166,6 +168,32 @@ func (a *API) Account(r *http.Request, id ID) (any, error) {
 	if e := a.DB.Collection("User").FindOne(ctx, M{"_id": id}, options.FindOne().SetProjection(M{"email": 1, "name": 1, "username": 1, "image": 1, "bio": 1, "level": 1, "points": 1, "createdAt": 1})).Decode(&u); e != nil {
 		return nil, e
 	}
+	if r.URL.Path == "/api/user/progress" {
+		stats := M{}
+		var mu sync.Mutex
+		g, child := errgroup.WithContext(ctx)
+		g.SetLimit(3)
+		for key, coll := range map[string]string{"totalReviews": "Review", "totalVerdicts": "Verdict", "totalQuizzes": "QuizAttempt", "totalDiscussions": "Discussion"} {
+			g.Go(func() error {
+				n, e := a.DB.Collection(coll).CountDocuments(child, M{"userId": id})
+				if e != nil {
+					return e
+				}
+				mu.Lock()
+				stats[key] = n
+				mu.Unlock()
+				return nil
+			})
+		}
+		if err := g.Wait(); err != nil {
+			return nil, err
+		}
+		state, e := a.badges(ctx, id, false)
+		if e != nil {
+			return nil, e
+		}
+		return M{"data": M{"points": M{"level": u["level"], "totalPoints": u["points"], "statistics": stats}, "badges": state}}, nil
+	}
 	p, e := a.prefs(ctx, id)
 	if e != nil {
 		return nil, e
@@ -192,20 +220,6 @@ func (a *API) Account(r *http.Request, id ID) (any, error) {
 		u["joinedAt"] = u["createdAt"]
 		u["stats"] = M{"moviesWatched": len(w.Movies), "showsWatched": len(w.TV), "watchlistCount": len(list.Movies) + len(list.TV)}
 		return M{"data": u}, nil
-	case "/api/user/progress":
-		stats := M{}
-		for key, coll := range map[string]string{"totalReviews": "Review", "totalVerdicts": "Verdict", "totalQuizzes": "QuizAttempt", "totalDiscussions": "Discussion"} {
-			n, e := a.DB.Collection(coll).CountDocuments(ctx, M{"userId": id})
-			if e != nil {
-				return nil, e
-			}
-			stats[key] = n
-		}
-		state, e := a.badges(ctx, id, false)
-		if e != nil {
-			return nil, e
-		}
-		return M{"data": M{"points": M{"level": u["level"], "totalPoints": u["points"], "statistics": stats}, "badges": state}}, nil
 	case "/api/personal":
 		if !p.Mood.Privacy.Allow {
 			return M{"picks": []M{}}, nil
