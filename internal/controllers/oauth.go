@@ -90,6 +90,11 @@ func (a *API) OAuth(r *http.Request, _ ID) (any, error) {
 			}
 			return nil, problem{400, "This server requires the installed FlickMate app for Google sign-in."}
 		}
+		if n, e := attempts.CountDocuments(ctx, M{}, options.Count().SetLimit(500)); e != nil {
+			return nil, e
+		} else if n >= 500 {
+			return nil, retryProblem{problem: problem{429, "Too many sign-in attempts. Try again later."}, retryAfter: 10}
+		}
 		state, ticket, nonce, verifier := oauth2.GenerateVerifier(), oauth2.GenerateVerifier(), oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
 		_, e := attempts.InsertOne(ctx, M{"_id": digest(state), "ticket": digest(ticket), "returnto": start.ReturnTo, "nonce": nonce, "verifier": verifier, "expires": time.Now().Add(5 * time.Minute)})
 		if e != nil {

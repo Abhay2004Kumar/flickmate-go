@@ -93,7 +93,21 @@ func (a *API) Devices(r *http.Request, id ID) (any, error) {
 	if decode(r, &b) != nil || !(tokenPattern.MatchString(b.Token) || a.Delivery.Firebase != nil && androidToken.MatchString(b.Token)) {
 		return nil, bad
 	}
-	_, e := devices.UpdateOne(r.Context(), M{"_id": digest(b.Token)}, M{"$set": M{"owner": id, "session": session, "token": b.Token, "updatedAt": time.Now()}}, options.UpdateOne().SetUpsert(true))
+	key := digest(b.Token)
+	existing, e := devices.CountDocuments(r.Context(), M{"_id": key, "owner": id})
+	if e != nil {
+		return nil, e
+	}
+	if existing == 0 {
+		owned, e := devices.CountDocuments(r.Context(), M{"owner": id})
+		if e != nil {
+			return nil, e
+		}
+		if owned >= 10 {
+			return nil, retryProblem{problem: problem{429, "Device limit reached. Remove an existing device first."}, retryAfter: 60}
+		}
+	}
+	_, e = devices.UpdateOne(r.Context(), M{"_id": key}, M{"$set": M{"owner": id, "session": session, "token": b.Token, "updatedAt": time.Now()}}, options.UpdateOne().SetUpsert(true))
 	return ok, e
 }
 

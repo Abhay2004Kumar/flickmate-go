@@ -89,6 +89,10 @@ func (a *API) Auth(r *http.Request, id ID) (any, error) {
 		}
 	}
 	if action == "login" {
+		failKey := "email:" + b.Email
+		if blocked, wait := a.rateLimiters().authFail.Blocked(failKey); blocked {
+			return nil, tooMany(wait)
+		}
 		e := users.FindOne(ctx, M{"email": b.Email}).Decode(&user)
 		if e != nil && !errors.Is(e, mongo.ErrNoDocuments) {
 			return nil, e
@@ -98,8 +102,10 @@ func (a *API) Auth(r *http.Request, id ID) (any, error) {
 			hash = "$2b$12$X7nLdZKPqYFScmslwtKU4.BB6hTu0oA1PLjQY7YOSTrgHCVPuzKuK"
 		}
 		if bcrypt.CompareHashAndPassword([]byte(hash), []byte(b.Password)) != nil || user.Password == "" {
+			a.rateLimiters().authFail.Allow(failKey)
 			return nil, problem{401, "Incorrect email or password."}
 		}
+		a.rateLimiters().authFail.Reset(failKey)
 		return a.issue(ctx, user)
 	}
 	if len([]rune(b.Password)) < 8 {
@@ -109,12 +115,18 @@ func (a *API) Auth(r *http.Request, id ID) (any, error) {
 		return nil, problem{400, "Enter a name and a username with 3-30 letters, digits or underscores."}
 	}
 	if action == "change-password" {
+		failKey := "pw:" + id.Hex()
+		if blocked, wait := a.rateLimiters().authFail.Blocked(failKey); blocked {
+			return nil, tooMany(wait)
+		}
 		if e := users.FindOne(ctx, M{"_id": id}).Decode(&user); e != nil {
 			return nil, e
 		}
 		if bcrypt.CompareHashAndPassword([]byte(user.Password), []byte(b.CurrentPassword)) != nil {
+			a.rateLimiters().authFail.Allow(failKey)
 			return nil, problem{403, "Current password does not match."}
 		}
+		a.rateLimiters().authFail.Reset(failKey)
 	}
 	hash, e := bcrypt.GenerateFromPassword([]byte(b.Password), 12)
 	if e != nil {

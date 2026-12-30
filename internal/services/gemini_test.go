@@ -91,3 +91,24 @@ func BenchmarkCatalogCached(b *testing.B) {
 		}
 	})
 }
+
+func TestGeminiGlobalRateLimit(t *testing.T) {
+	calls := 0
+	g := NewGemini("test-key", "gemini-2.5-flash")
+	g.client.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"candidates":[{"content":{"parts":[{"text":"{\"text\":\"ok\"}"}]}}]}`))}, nil
+	})
+	for i := 0; i < 10; i++ {
+		if !g.limiter.Allow() {
+			t.Fatalf("expected burst token %d allowed", i+1)
+		}
+	}
+	var out struct{ Text string }
+	if g.Generate(context.Background(), "instr", InsightSchema, Object{"title": "Test"}, &out) {
+		t.Fatal("expected Generate to return false when rate limited")
+	}
+	if calls != 0 {
+		t.Fatalf("expected 0 HTTP calls when limited, got %d", calls)
+	}
+}

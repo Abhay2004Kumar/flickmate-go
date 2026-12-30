@@ -98,6 +98,12 @@ func (a *API) Checkout(r *http.Request, _ ID) (any, error) {
 	if decode(r, &b) != nil || b.Amount < 5000 || b.Amount > 99999900 || b.Amount%100 != 0 || !validEmail(b.DonorEmail) || len(b.DonorName) > 100 || strings.ContainsAny(b.DonorName, "\r\n") || len(b.RequestID) > 100 {
 		return nil, problem{400, "Enter your email and a whole rupee amount of at least 50."}
 	}
+	if ok, wait := a.rateLimiters().checkoutGlobal.Allow("global"); !ok {
+		return nil, tooMany(wait)
+	}
+	if ok, wait := a.rateLimiters().checkoutMail.Allow(strings.ToLower(b.DonorEmail)); !ok {
+		return nil, tooMany(wait)
+	}
 	if b.RequestID == "" {
 		b.RequestID = bson.NewObjectID().Hex()
 	}
@@ -174,6 +180,12 @@ func (a *API) Contact(r *http.Request, _ ID) (any, error) {
 	}
 	if !a.Delivery.MailEnabled() || !validEmail(a.Delivery.Contact) {
 		return nil, problem{503, "Contact email is unavailable."}
+	}
+	if ok, wait := a.rateLimiters().contactGlobal.Allow("global"); !ok {
+		return nil, tooMany(wait)
+	}
+	if ok, wait := a.rateLimiters().contactMail.Allow(strings.ToLower(b.Email)); !ok {
+		return nil, tooMany(wait)
 	}
 	var receipt [24]byte
 	rand.Read(receipt[:])

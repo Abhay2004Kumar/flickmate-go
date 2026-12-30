@@ -222,3 +222,36 @@ func checkLeaderboardPages(t *testing.T, ctx context.Context, db *mongo.Database
 		}
 	}
 }
+
+func TestTrustedProxies(t *testing.T) {
+	if got := routes.ParseTrustedProxies(" , 10.0.0.1 , 100.64.0.0/10, "); len(got) != 2 || got[0] != "10.0.0.1" || got[1] != "100.64.0.0/10" {
+		t.Fatalf("unexpected parsed proxies: %#v", got)
+	}
+	if _, err := routes.NewWithProxies(&controllers.API{Catalog: services.NewCatalog("")}, "", []string{"not-a-cidr"}); err == nil {
+		t.Fatal("expected invalid proxy CIDR error")
+	}
+	// With trusted proxy configured, two different X-Forwarded-For clients get independent buckets.
+	h, err := routes.NewWithProxies(&controllers.API{Catalog: services.NewCatalog("")}, "", []string{"127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func(xff string) int {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest("POST", "/api/contact", strings.NewReader("{}"))
+		r.RemoteAddr = "127.0.0.1:4321"
+		r.Header.Set("X-Forwarded-For", xff)
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+	for i := 0; i < 4; i++ {
+		if code := send("198.51.100.10"); code == 429 {
+			t.Fatalf("client A hit 429 early on attempt %d", i+1)
+		}
+	}
+	if code := send("198.51.100.10"); code != 429 {
+		t.Fatalf("expected client A limited, got %d", code)
+	}
+	if code := send("198.51.100.20"); code == 429 {
+		t.Fatalf("expected client B unaffected by client A, got 429")
+	}
+}

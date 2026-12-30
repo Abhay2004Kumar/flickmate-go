@@ -84,7 +84,10 @@ func main() {
 	api.Delivery = controllers.Delivery{Firebase: controllers.NewFirebase(ctx, env("FIREBASE_PROJECT_ID"), env("FIREBASE_CLIENT_EMAIL"), env("FIREBASE_PRIVATE_KEY")), Port: port, SSL: env("SMTP_SECURE") == "true", Contact: env("CONTACT_RECIPIENT_EMAIL"), From: env("SMTP_FROM_EMAIL"), Host: env("SMTP_HOST"), User: env("SMTP_USER"), Password: env("SMTP_PASSWORD"), Push: env("PUSH_ENABLED") == "true", ExpoToken: env("EXPO_ACCESS_TOKEN")}
 	finished := make(chan struct{})
 	go func() { defer close(finished); api.RunDelivery(ctx) }()
-	router := routes.New(api, os.Getenv("ALLOWED_ORIGINS"))
+	router, err := routes.NewWithProxies(api, os.Getenv("ALLOWED_ORIGINS"), routes.ParseTrustedProxies(os.Getenv("TRUSTED_PROXIES")))
+	if err != nil {
+		log.Fatalf("Invalid TRUSTED_PROXIES: %v", err)
+	}
 	server := &http.Server{Addr: addr, Handler: router, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16384}
 	// A registered web client can use its existing loopback redirect over adb reverse.
 	// Bind only that callback, and only when the local URI was explicitly configured.

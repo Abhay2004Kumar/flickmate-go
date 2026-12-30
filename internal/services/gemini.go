@@ -11,11 +11,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 type Gemini struct {
 	key, model string
 	slots      chan struct{}
+	limiter    *rate.Limiter
 	client     *http.Client
 }
 
@@ -26,12 +29,15 @@ func NewGemini(key, model string) *Gemini {
 	if key == "" || !regexp.MustCompile("^[a-zA-Z0-9._-]+$").MatchString(model) {
 		return nil
 	}
-	return &Gemini{key: key, model: model, slots: make(chan struct{}, 4), client: &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return &Gemini{key: key, model: model, slots: make(chan struct{}, 4), limiter: rate.NewLimiter(rate.Every(2*time.Second), 10), client: &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 }
 
 // Keep instructions separate from user-supplied data. All consumers validate model output.
 func (g *Gemini) Generate(ctx context.Context, instruction string, schema Object, input, out any) bool {
 	if g == nil {
+		return false
+	}
+	if g.limiter != nil && !g.limiter.Allow() {
 		return false
 	}
 	select {

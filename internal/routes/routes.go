@@ -10,10 +10,28 @@ import (
 	"strings"
 )
 
+// ParseTrustedProxies splits a comma-separated TRUSTED_PROXIES env value.
+func ParseTrustedProxies(raw string) []string {
+	var proxies []string
+	for _, entry := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(entry); p != "" {
+			proxies = append(proxies, p)
+		}
+	}
+	return proxies
+}
+
 func New(a *controllers.API, origins string) *gin.Engine {
+	engine, _ := NewWithProxies(a, origins, nil)
+	return engine
+}
+
+func NewWithProxies(a *controllers.API, origins string, trustedProxies []string) (*gin.Engine, error) {
 	engine := gin.New()
 	engine.RedirectTrailingSlash = false
-	_ = engine.SetTrustedProxies(nil)
+	if err := engine.SetTrustedProxies(trustedProxies); err != nil {
+		return nil, err
+	}
 	engine.Use(gin.CustomRecoveryWithWriter(io.Discard, func(c *gin.Context, _ any) {
 		slog.Error("handler recovered", "route", c.FullPath(), "method", c.Request.Method)
 		c.AbortWithStatusJSON(500, gin.H{"error": "Internal server error."})
@@ -78,5 +96,5 @@ func New(a *controllers.API, origins string) *gin.Engine {
 	bind("database", a.ContactStatus, "POST /api/contact/status")
 	bind("member", a.Devices, "GET /api/devices", "POST /api/devices", "DELETE /api/devices")
 	engine.NoRoute(func(c *gin.Context) { c.JSON(404, gin.H{"error": "API route not found."}) })
-	return engine
+	return engine, nil
 }

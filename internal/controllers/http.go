@@ -4,31 +4,70 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flickmate-go/internal/middleware"
 	"flickmate-go/internal/services"
 	"github.com/gin-gonic/gin"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"golang.org/x/time/rate"
 	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
-type API struct {
-	Google   *Google
-	Delivery Delivery
-	Stripe   Stripe
-	DB       *mongo.Database
-	Catalog  *services.Catalog
+type limiters struct {
+	userWrite      *middleware.KeyedLimiter
+	userQuiz       *middleware.KeyedLimiter
+	authFail       *middleware.KeyedLimiter
+	contactMail    *middleware.KeyedLimiter
+	contactGlobal  *middleware.KeyedLimiter
+	checkoutMail   *middleware.KeyedLimiter
+	checkoutGlobal *middleware.KeyedLimiter
 }
+
+type API struct {
+	Google     *Google
+	Delivery   Delivery
+	Stripe     Stripe
+	DB         *mongo.Database
+	Catalog    *services.Catalog
+	initLimits sync.Once
+	limits     *limiters
+}
+
+func (a *API) rateLimiters() *limiters {
+	a.initLimits.Do(func() {
+		a.limits = &limiters{
+			userWrite:      middleware.NewKeyedLimiter(rate.Every(2*time.Second), 20, 10000, 10*time.Minute),
+			userQuiz:       middleware.NewKeyedLimiter(rate.Every(12*time.Second), 3, 10000, 10*time.Minute),
+			authFail:       middleware.NewKeyedLimiter(rate.Every(12*time.Second), 5, 20000, 15*time.Minute),
+			contactMail:    middleware.NewKeyedLimiter(rate.Every(20*time.Second), 2, 10000, 15*time.Minute),
+			contactGlobal:  middleware.NewKeyedLimiter(rate.Every(2*time.Second), 10, 1, 15*time.Minute),
+			checkoutMail:   middleware.NewKeyedLimiter(rate.Every(15*time.Second), 3, 10000, 15*time.Minute),
+			checkoutGlobal: middleware.NewKeyedLimiter(rate.Every(2*time.Second), 10, 1, 15*time.Minute),
+		}
+	})
+	return a.limits
+}
+
 type M = bson.M
 type ID = bson.ObjectID
 type Handler func(*http.Request, ID) (any, error)
 type problem struct {
 	status  int
 	message string
+}
+type retryProblem struct {
+	problem
+	retryAfter int
+}
+
+func tooMany(wait int) error {
+	return retryProblem{problem: problem{429, "Too many requests."}, retryAfter: wait}
 }
 
 func (p problem) Error() string { return p.message }
@@ -73,6 +112,9 @@ func (a *API) Wrap(fn Handler, access string) gin.HandlerFunc {
 				id, err = a.authenticate(r)
 			}
 		}
+		if err == nil && access == "member" && !id.IsZero() {
+			err = a.checkUserLimit(r, id)
+		}
 		if err == nil {
 			data, err = fn(r, id)
 		}
@@ -105,7 +147,13 @@ func (a *API) Wrap(fn Handler, access string) gin.HandlerFunc {
 			return
 		}
 		var p problem
+		var rp retryProblem
 		switch {
+		case errors.As(err, &rp):
+			p = rp.problem
+			if rp.retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(rp.retryAfter))
+			}
 		case errors.As(err, &p):
 		case errors.Is(err, mongo.ErrNoDocuments), errors.Is(err, services.ErrNotFound):
 			p = missing
@@ -152,6 +200,21 @@ func (a *API) Health(r *http.Request, _ ID) (any, error) {
 		return M{"ready": true}, nil
 	}
 	return M{"service": "FlickMate Go API", "status": "ok", "catalogConfigured": configured, "databaseConfigured": a.DB != nil}, nil
+}
+
+func (a *API) checkUserLimit(r *http.Request, id ID) error {
+	if r.Method == http.MethodPost && r.URL.Path == "/api/quiz" {
+		if ok, wait := a.rateLimiters().userQuiz.Allow(id.Hex()); !ok {
+			return tooMany(wait)
+		}
+		return nil
+	}
+	if (r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete) && r.URL.Path != "/api/auth/logout" && r.URL.Path != "/api/auth/change-password" {
+		if ok, wait := a.rateLimiters().userWrite.Allow(id.Hex()); !ok {
+			return tooMany(wait)
+		}
+	}
+	return nil
 }
 
 func eligibleForBadges(path string) bool {
